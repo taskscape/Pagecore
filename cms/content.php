@@ -590,13 +590,18 @@ function cms_content_posts_url($page, $query, $category) {
     var navJson = document.getElementById('nav-json');
     var navStatus = document.getElementById('nav-status');
     saveNav.addEventListener('click', function () {
+      var submitted = navJson.value;
       saveNav.disabled = true;
       setStatus(navStatus, 'Saving navigation...');
-      post('save-nav', { json: navJson.value, revision: cfg.navRevision || 'missing' })
+      post('save-nav', { json: submitted, revision: cfg.navRevision || 'missing' })
         .then(function (res) {
-          navJson.value = res.json || navJson.value;
           cfg.navRevision = res.revision || cfg.navRevision;
-          setStatus(navStatus, 'Navigation saved.');
+          if (navJson.value === submitted) {
+            navJson.value = res.json || submitted;
+            setStatus(navStatus, 'Navigation saved.');
+          } else {
+            setStatus(navStatus, 'Navigation saved. Newer edits are unsaved.');
+          }
         })
         .catch(function (err) {
           setStatus(navStatus, err.message, true);

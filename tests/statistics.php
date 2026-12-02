@@ -72,6 +72,23 @@ try {
     }
     statistics_check(!cms_statistics_check_rate('test-source', 1000), 'The collector rate limit was not enforced.');
     statistics_check(cms_statistics_check_rate('test-source', 1001), 'The collector rate limit did not expire.');
+
+    $ratePath = $root . '/.state/statistics-rate.json';
+    foreach (array('{"minute":', '{"minute":"1002","counts":{"test-source":120}}',
+        '{"minute":1002,"counts":{"test-source":"120"}}') as $badState) {
+        file_put_contents($ratePath, $badState);
+        statistics_check(cms_statistics_check_rate('test-source', 1002), 'Malformed rate state blocked a qualifying read.');
+        $rate = json_decode(file_get_contents($ratePath), true, 16, JSON_THROW_ON_ERROR);
+        statistics_check($rate === array('minute' => 1002, 'counts' => array('test-source' => 1)), 'The repaired rate state did not count the current read.');
+    }
+    statistics_check(cms_statistics_check_rate('test-source', 1003), 'The repaired rate state did not roll over.');
+
+    unlink($ratePath);
+    mkdir($ratePath);
+    $readFailure = null;
+    try { cms_statistics_check_rate('test-source', 1003); }
+    catch (RuntimeException $error) { $readFailure = $error->getMessage(); }
+    statistics_check($readFailure === 'Could not read the statistics rate limit.' && is_dir($ratePath), 'A filesystem failure was treated as a corrupt rate bucket.');
 } finally {
     $files = new RecursiveIteratorIterator(
         new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),

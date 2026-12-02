@@ -1,8 +1,9 @@
 (() => {
   const tracker = document.currentScript;
   if (!tracker || navigator.webdriver) return;
-  const { pagecoreReadUrl, ticket, content, seconds } = tracker.dataset;
+  const { pagecoreReadUrl, ticket, content, seconds, ticketLifetime } = tracker.dataset;
   const minimum = Number(seconds) * 1000;
+  const ticketDeadline = Number(ticketLifetime) * 1000;
   if (!pagecoreReadUrl || !ticket || !content || !Number.isFinite(minimum) || minimum <= 0) return;
 
   let target;
@@ -16,6 +17,39 @@
   let visibleTime = 0;
   let reachedMidpoint = false;
   let lastVisibleSample = null;
+  const retryDelays = [1000, 2000, 4000];
+  const retryableStatuses = [408, 500, 502, 503, 504];
+
+  async function deliver() {
+    let delay = 0;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      if (delay > 30_000 || performance.now() + delay >= ticketDeadline) return;
+      if (delay) await new Promise(resolve => window.setTimeout(resolve, delay));
+      if (performance.now() >= ticketDeadline) return;
+      let response;
+      try {
+        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(10_000) : undefined;
+        response = await fetch(pagecoreReadUrl, {
+          method: 'POST',
+          mode: 'same-origin',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'text/plain' },
+          body: ticket,
+          signal,
+          keepalive: true
+        });
+      } catch {
+        // A network failure has no response and can be retried.
+      }
+      if (response && !retryableStatuses.includes(response.status)) return;
+      if (attempt === retryDelays.length) return;
+      const retryAfter = response?.headers.get('Retry-After');
+      const retryAfterMs = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+      delay = Math.max(retryDelays[attempt], retryAfterMs || 0);
+    }
+  }
+
   function resetSample() {
     lastVisibleSample = null;
   }
@@ -41,17 +75,9 @@
     window.clearInterval(timer);
     document.removeEventListener('visibilitychange', resetSample);
     window.removeEventListener('pagehide', resetSample);
-    const send = () => fetch(pagecoreReadUrl, {
-      method: 'POST',
-      mode: 'same-origin',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'text/plain' },
-      body: ticket,
-      keepalive: true
-    });
     // Serialize first reads across tabs so each sees the issued reader cookie.
-    const delivery = navigator.locks ? navigator.locks.request(pagecoreReadUrl, send) : send();
-    delivery.catch(() => {});
+    if (navigator.locks) navigator.locks.request(pagecoreReadUrl, deliver).catch(deliver);
+    else void deliver();
   }
 
   document.addEventListener('visibilitychange', resetSample);

@@ -94,6 +94,51 @@ cron_check(!PagecoreUpdateState::maintenanceActive($state), 'Maintenance was not
 PagecoreUpdateState::setMaintenance($state, 'stale', time() - (PagecoreUpdateState::MAINTENANCE_SECONDS + 10));
 cron_check(!PagecoreUpdateState::maintenanceActive($state), 'An expired maintenance window stayed active.');
 
+/* --------------------------------------- apply while a feed check is cooling down */
+define('CMS_LOADED', true);
+require dirname(__DIR__) . '/cms/update-service.php';
+$updateConfig = array(
+    'update_channel' => 'main',
+    'update_apply' => true,
+    'update_manifest_url' => '',
+    'update_state_dir' => $state,
+    'site_root' => $state . '/missing-site',
+);
+function cms_cfg($key, $default = null) { return $GLOBALS['updateConfig'][$key] ?? $default; }
+function cms_update_state_dir() { return cms_cfg('update_state_dir'); }
+function cms_build_identity() { return PagecoreUpdatePolicy::unstampedBuild('2.49.0'); }
+function cms_version() { return '2.49.0'; }
+function cms_audit_event($event, $status, $details) {}
+
+$now = time();
+$freshFeed = array_merge(PagecoreUpdateState::blank(), array(
+    'checked_at' => $now,
+    'last_attempt_at' => $now,
+    'decision' => 'available',
+    'latest' => array(
+        'version' => '2.50.1',
+        'commit' => str_repeat('b', 40),
+        'commit_time' => $now,
+        'channel' => 'main',
+        'min_php' => '8.3.0',
+        'archive_url' => 'https://github.com/taskscape/Pagecore/pagecore.zip',
+        'archive_bytes' => 10240,
+    ),
+));
+PagecoreUpdateState::write($state, $freshFeed);
+$result = cms_update_run(false);
+$recorded = PagecoreUpdateState::read($state);
+cron_check($result['status'] === 'blocked' && $recorded['last_apply']['stage'] === 'preflight', 'Manual apply did not reach the installer after a successful check.');
+cron_check($recorded['last_attempt_at'] === $now && $recorded['error'] === null, 'Manual apply tried to refresh the feed again during cooldown.');
+$result = cms_update_run(true);
+cron_check($result['status'] === 'throttled' && $result['retry_after'] > 0, 'Unattended apply bypassed the cooldown.');
+PagecoreUpdateState::write($state, array_merge($freshFeed, array('checked_at' => 0)));
+$result = cms_update_run(false);
+cron_check($result['status'] === 'throttled' && $result['retry_after'] > 0, 'Manual apply reused a stale feed during cooldown.');
+PagecoreUpdateState::write($state, array_merge($freshFeed, array('error' => 'Feed request failed.')));
+$result = cms_update_run(false);
+cron_check($result['status'] === 'throttled' && $result['retry_after'] > 0, 'Manual apply reused a feed after a failed check.');
+
 foreach (array('update-status.json', 'update.lock', 'maintenance.json') as $file) { @unlink($state . '/' . $file); }
 @rmdir($state);
 

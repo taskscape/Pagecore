@@ -28,6 +28,7 @@ return array(
     'update_auto_apply' => true,
     'update_cron_key' => '',
     'content_dir' => $private . '/content',
+    // Compare the posts index with the Markdown file contents on listing requests.
     'external_edit_validation' => true,
     'rendered_content_cache' => true,
     'statistics_enabled' => false,

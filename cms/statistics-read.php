@@ -34,7 +34,6 @@ if ($ticket === false || strlen($ticket) > 4096) {
 }
 $now = PagecoreTimePolicy::now(cms_cfg('timezone'));
 $target = cms_statistics_read_ticket($ticket, $_SESSION['cms_statistics_secret'] ?? '', $now->getTimestamp());
-session_write_close();
 $relative = $target === null ? null : PagecoreStatistics::sidecar($target['kind'], $target['key']);
 if ($relative === null) {
     http_response_code(400);
@@ -42,28 +41,38 @@ if ($relative === null) {
 }
 
 $cookieName = cms_statistics_cookie_name();
-$cookie = $_COOKIE[$cookieName] ?? '';
-// Use the server's client address for short-lived rate buckets only.
-$secret = cms_cfg('password_hash');
-$minute = intdiv($now->getTimestamp(), 60);
-$source = hash_hmac('sha256', 'rate:' . $minute . ':' . cms_login_source(), $secret);
-try {
-    if (!cms_statistics_check_rate($source, $minute)) {
-        http_response_code(429);
+// Serialize delivery of the same ticket with the session lock. A retry of a
+// recorded read can reissue its cookie even when the first response was lost.
+$receiptKey = hash('sha256', $ticket);
+$receipts = $_SESSION['cms_statistics_receipts'] ?? array();
+$reader = $receipts[$receiptKey] ?? null;
+if ($reader === null) {
+    $cookie = $_COOKIE[$cookieName] ?? '';
+    $secret = cms_cfg('password_hash');
+    $minute = intdiv($now->getTimestamp(), 60);
+    // Use the server's client address for short-lived rate buckets only.
+    $source = hash_hmac('sha256', 'rate:' . $minute . ':' . cms_login_source(), $secret);
+    try {
+        if (!cms_statistics_check_rate($source, $minute)) {
+            http_response_code(429);
+            exit;
+        }
+        if ($target['kind'] === 'post' && !cms_statistics_public_post($target['key'])) {
+            http_response_code(400);
+            exit;
+        }
+        $day = $now->format('Y-m-d');
+        [$reader, $identifier, $firstDay] = PagecoreStatistics::identity(is_string($cookie) ? $cookie : '', $day, $secret);
+        cms_statistics_record($relative, array($day, $identifier, $firstDay, $target['title']), $now);
+        $receipts[$receiptKey] = $reader;
+        $_SESSION['cms_statistics_receipts'] = array_slice($receipts, -128, null, true);
+    } catch (Throwable $error) {
+        error_log('Pagecore statistics collection failed: ' . $error->getMessage());
+        http_response_code(503);
         exit;
     }
-    if ($target['kind'] === 'post' && !cms_statistics_public_post($target['key'])) {
-        http_response_code(400);
-        exit;
-    }
-    $day = $now->format('Y-m-d');
-    [$reader, $identifier, $firstDay] = PagecoreStatistics::identity(is_string($cookie) ? $cookie : '', $day, $secret);
-    cms_statistics_record($relative, array($day, $identifier, $firstDay, $target['title']), $now);
-} catch (Throwable $error) {
-    error_log('Pagecore statistics collection failed: ' . $error->getMessage());
-    http_response_code(503);
-    exit;
 }
+session_write_close();
 setcookie($cookieName, $reader, array(
     'expires' => $now->getTimestamp() + PagecoreStatistics::COOKIE_LIFETIME,
     'path' => cms_admin_url('statistics-read.php'),

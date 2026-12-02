@@ -27,10 +27,10 @@ function installer_site($root, $oldCommit) {
 }
 
 /** Build the published archive; $engineSource lets a test ship a broken engine. */
-function installer_archive($root, $name, $newCommit, $engineSource) {
+function installer_archive($root, $name, $newCommit, $engineSource, $moduleSource = "<?php\nfinal class Sample { const V = 'new'; }\n") {
     $files = array(
         'cms/engine.php' => $engineSource,
-        'cms/modules/sample.php' => "<?php\nfinal class Sample { const V = 'new'; }\n",
+        'cms/modules/sample.php' => $moduleSource,
         'cms/build.json' => installer_stamp('2.50.1', $newCommit, '2026-09-06T11:02:44Z'),
         'VERSION' => "2.50.1\n",
     );
@@ -72,8 +72,8 @@ function installer_transport($archivePath, $hosts) {
     ));
 }
 
-function installer_make($site, $root, $archivePath, $hosts, $apply = true) {
-    return new PagecoreUpdateInstaller(array(
+function installer_make($site, $root, $archivePath, $hosts, $apply = true, $options = array()) {
+    return new PagecoreUpdateInstaller(array_merge(array(
         'site_root' => $site,
         'state_dir' => $root . '/private/state',
         'work_dir' => $root . '/private/updates',
@@ -82,10 +82,37 @@ function installer_make($site, $root, $archivePath, $hosts, $apply = true) {
         'preserve' => array('config.php'),
         'allowed_hosts' => $hosts,
         'transport' => installer_transport($archivePath, $hosts),
-    ));
+    ), $options));
 }
 
-$goodEngine = "<?php\ndefine('PAGECORE_VERSION', '2.50.1');\n// new engine\n";
+if (in_array('--archive-preflight', $argv, true)) {
+    $site = installer_site($root, $oldCommit);
+    $attempts = 0;
+    try {
+        $transport = new PagecoreUpdateTransport(array('allowed_hosts' => $hosts, 'fetcher' => function () use (&$attempts) {
+            $attempts++;
+            throw new RuntimeException('An unavailable archive format must never be downloaded.');
+        }));
+        $installer = installer_make($site, $root, null, $hosts, true, array('transport' => $transport));
+        $feed = array('archive_url' => $archiveUrl, 'min_php' => '8.3.0', 'archive_bytes' => 10240);
+        $checks = array_column($installer->preflight($feed), null, 'id');
+        installer_check($checks['archive_support']['ok'] === class_exists('ZipArchive'), 'ZIP preflight accepted a different archive extension.');
+        if (!class_exists('ZipArchive')) {
+            $result = $installer->apply($feed, array('version' => '2.49.0'));
+            installer_check($result->status === 'blocked' && $result->stage === 'preflight' && $attempts === 0, 'ZIP preflight did not block before download.');
+            installer_check(str_contains($result->message, 'ZipArchive'), 'ZIP preflight did not identify the missing extension.');
+        }
+        $feed['archive_url'] = 'https://github.com/taskscape/Pagecore/releases/download/build-bbbbbbb/pagecore.TAR.GZ?download=1';
+        $checks = array_column($installer->preflight($feed), null, 'id');
+        installer_check($checks['archive_support']['ok'] === (class_exists('PharData') && extension_loaded('zlib')), 'Tar.gz preflight checked the wrong extensions.');
+    } finally {
+        PagecoreUpdateFiles::removeTree($root);
+    }
+    if ($failures) { fwrite(STDERR, implode(PHP_EOL, $failures) . PHP_EOL); exit(1); }
+    exit(0);
+}
+
+$goodEngine = "<?php\nrequire_once __DIR__ . '/modules/sample.php';\ndefine('PAGECORE_VERSION', '2.50.1');\n// new engine\n";
 $brokenEngine = "<?php\nfunction broken( {\n";
 
 /* ------------------------------------------------------------- happy path */
@@ -122,20 +149,66 @@ installer_check(!$outcome->ok && $outcome->stage === 'download', 'A checksum mis
 installer_check(strpos((string) file_get_contents($site . '/cms/engine.php'), 'old engine') !== false, 'A failed download modified the live engine.');
 PagecoreUpdateFiles::removeTree($root);
 
+/* --------------------------------------- staged PHP validation before swap */
+foreach (array(
+    array($brokenEngine, '<?php echo "fixture";', 'engine.php did not parse'),
+    array(file_get_contents(dirname(__DIR__) . '/cms/engine.php'), '<?php echo "fixture";', 'runtime.php'),
+    array($goodEngine, "<?php require_once __DIR__ . '/missing.php';", 'missing.php'),
+    array($goodEngine, '<?php function broken( {', 'modules/sample.php did not parse'),
+) as $invalidRelease) {
+    mkdir($root, 0700, true);
+    $site = installer_site($root, $oldCommit);
+    $archive = installer_archive($root, 'broken.zip', $newCommit, $invalidRelease[0], $invalidRelease[1]);
+    $feed = installer_feed($archive, $archiveUrl, $newCommit, $hosts);
+    $rename = function () { throw new RuntimeException('An invalid staged engine must never enter the swap.'); };
+    $installer = installer_make($site, $root, $archive, $hosts, true, array('rename_directory' => $rename));
+    $outcome = $installer->apply($feed, $installed);
+    installer_check(!$outcome->ok && $outcome->stage === 'validate' && str_contains($outcome->message, $invalidRelease[2]), 'Bad staged PHP was not rejected before the swap: ' . $outcome->message);
+    installer_check(str_contains((string) file_get_contents($site . '/cms/engine.php'), 'old engine'), 'A validation failure changed the live engine.');
+    installer_check(glob($site . '/cms.*') === array(), 'A validation failure left staging or retired files.');
+    installer_check($installer->snapshots() === array(), 'A validation failure created a rollback snapshot.');
+    PagecoreUpdateFiles::removeTree($root);
+}
+
 /* --------------------------------------------- postcheck triggers rollback */
 mkdir($root, 0700, true);
 $site = installer_site($root, $oldCommit);
-// Hashes match the manifest, so verification passes; only the structural
-// postcheck after the swap can catch this, which must roll the swap back.
-$archive = installer_archive($root, 'broken.zip', $newCommit, $brokenEngine);
+$archive = installer_archive($root, 'release.zip', $newCommit, $goodEngine);
 $feed = installer_feed($archive, $archiveUrl, $newCommit, $hosts);
-$outcome = installer_make($site, $root, $archive, $hosts)->apply($feed, $installed);
-installer_check(!$outcome->ok && $outcome->stage === 'postcheck', 'A broken engine was not caught after the swap: ' . $outcome->stage);
+$rename = function ($source, $destination) use ($site) {
+    $renamed = rename($source, $destination);
+    if ($renamed && $destination === $site . '/cms' && str_starts_with(basename($source), 'cms.new-')) {
+        unlink($destination . '/modules/sample.php');
+    }
+    return $renamed;
+};
+$outcome = installer_make($site, $root, $archive, $hosts, true, array('rename_directory' => $rename))->apply($feed, $installed);
+installer_check(!$outcome->ok && $outcome->stage === 'postcheck', 'A file lost during the swap was not caught: ' . $outcome->stage);
 installer_check(strpos((string) file_get_contents($site . '/cms/engine.php'), 'old engine') !== false, 'The previous engine was not restored.');
 installer_check(file_get_contents($site . '/cms/config.php') === "<?php return array('site' => 'local');\n", 'Rollback lost the local configuration.');
 $leftovers = array_filter((array) scandir($site), function ($entry) { return strncmp($entry, 'cms.', 4) === 0; });
 installer_check($leftovers === array(), 'Rollback left staging directories behind.');
 installer_check(!PagecoreUpdateState::maintenanceActive($root . '/private/state'), 'Rollback left the maintenance flag set.');
+PagecoreUpdateFiles::removeTree($root);
+
+/* --------------------------------------------- rollback failure is durable */
+mkdir($root, 0700, true);
+$site = installer_site($root, $oldCommit);
+$archive = installer_archive($root, 'release.zip', $newCommit, $goodEngine);
+$feed = installer_feed($archive, $archiveUrl, $newCommit, $hosts);
+$rename = function ($source, $destination) use ($site) {
+    if ($destination === $site . '/cms') { return false; }
+    return rename($source, $destination);
+};
+$installer = installer_make($site, $root, $archive, $hosts, true, array('rename_directory' => $rename));
+$outcome = $installer->apply($feed, $installed);
+$retired = glob($site . '/cms.old-*');
+$staged = glob($site . '/cms.new-*');
+installer_check(!$outcome->ok && $outcome->stage === 'rollback' && str_contains($outcome->message, 'Automatic rollback failed'), 'An unsuccessful restore was not reported.');
+installer_check(count($retired) === 1 && count($staged) === 1 && is_file($retired[0] . '/engine.php') && is_file($staged[0] . '/engine.php'), 'Failed rollback removed a recoverable engine.');
+installer_check(count($retired) === 1 && str_contains($outcome->message, basename($retired[0])), 'Failed rollback did not identify the retired engine.');
+installer_check(!is_dir($site . '/cms') && PagecoreUpdateState::maintenanceActive($root . '/private/state'), 'Failed rollback cleared maintenance while the live CMS was unavailable.');
+installer_check(count($installer->snapshots()) === 1, 'Failed rollback removed the rollback snapshot.');
 PagecoreUpdateFiles::removeTree($root);
 
 /* ------------------------------------------------------- disabled and busy */
@@ -162,5 +235,16 @@ PagecoreUpdateFiles::removeTree($root);
 // Nothing the installer needs may be loaded after the directory swap.
 installer_check(PagecoreUpdateInstaller::warm(), 'Installer dependencies were not all loaded before the swap.');
 
+$pipes = array();
+$process = proc_open(array(PHP_BINARY, '-n', __FILE__, '--archive-preflight'), array(1 => array('pipe', 'w'), 2 => array('pipe', 'w')), $pipes);
+if (is_resource($process)) {
+    $output = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    installer_check(proc_close($process) === 0, 'Archive preflight without php.ini failed: ' . $output);
+} else {
+    installer_check(false, 'Could not start the archive preflight without php.ini.');
+}
+
 if ($failures) { fwrite(STDERR, implode(PHP_EOL, $failures) . PHP_EOL); exit(1); }
-fwrite(STDOUT, "PASS: installer swaps atomically, preserves configuration, and rolls back a failed postcheck\n");
+fwrite(STDOUT, "PASS: installer verifies staged PHP and archive support, preserves configuration, and checks rollback outcomes\n");

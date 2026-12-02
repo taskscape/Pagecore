@@ -33,8 +33,12 @@ final class PagecoreUpdateArchive {
             || strncmp($relative, self::EXTRACT_PREFIX, strlen(self::EXTRACT_PREFIX)) === 0;
     }
 
-    public static function available() {
-        return class_exists('ZipArchive') || class_exists('PharData');
+    public static function available($extension = null) {
+        $zip = class_exists('ZipArchive');
+        $tarGzip = class_exists('PharData') && extension_loaded('zlib');
+        if ($extension === '.zip') { return $zip; }
+        if ($extension === '.tar.gz') { return $tarGzip; }
+        return $zip || $tarGzip;
     }
 
     /** Extract the replaceable subset of an archive into an empty directory. */
@@ -46,6 +50,9 @@ final class PagecoreUpdateArchive {
         if (substr($archivePath, -4) === '.zip') {
             if (!class_exists('ZipArchive')) { return new PagecoreUpdateArchiveResult(false, 'This server has no ZipArchive support.'); }
             return self::extractZip($archivePath, $targetDirectory);
+        }
+        if (substr($archivePath, -7) === '.tar.gz' && !self::available('.tar.gz')) {
+            return new PagecoreUpdateArchiveResult(false, 'This server needs PharData and zlib to extract tar.gz updates.');
         }
         if (!class_exists('PharData')) { return new PagecoreUpdateArchiveResult(false, 'This server has no PharData support.'); }
         return self::extractTar($archivePath, $targetDirectory);
@@ -233,12 +240,47 @@ final class PagecoreUpdateArchive {
         return $decoded->ok ? PagecoreUpdatePolicy::normalizeBuild($decoded->value) : null;
     }
 
+    private static function phpTokens($path) {
+        $source = @file_get_contents($path);
+        if (!is_string($source) || $source === '') { return null; }
+        try { return @PhpToken::tokenize($source, TOKEN_PARSE); }
+        catch (Throwable $error) { return null; }
+    }
+
     /** Cheap structural proof that a PHP file survived the copy intact. */
     public static function parses($path) {
-        $source = @file_get_contents($path);
-        if (!is_string($source) || $source === '') { return false; }
-        try { $tokens = @token_get_all($source, TOKEN_PARSE); }
-        catch (Throwable $error) { return false; }
-        return is_array($tokens) && count($tokens) > 1;
+        $tokens = self::phpTokens($path);
+        return $tokens !== null && count($tokens) > 1;
+    }
+
+    /** Verify shipped PHP syntax and literal requires rooted in this CMS tree. */
+    public static function phpValidationError($cmsRoot, $relative) {
+        $path = $cmsRoot . '/' . $relative;
+        $tokens = self::phpTokens($path);
+        if ($tokens === null || count($tokens) <= 1) { return 'cms/' . $relative . ' did not parse.'; }
+
+        $tokens = array_values(array_filter($tokens, function ($token) { return !$token->isIgnorable(); }));
+        foreach ($tokens as $index => $token) {
+            if (!$token->is(array(T_REQUIRE, T_REQUIRE_ONCE))) { continue; }
+            $base = $tokens[$index + 1] ?? null;
+            $operator = $tokens[$index + 2] ?? null;
+            $literal = $tokens[$index + 3] ?? null;
+            if ($base === null || $operator === null || $literal === null || $operator->text !== '.'
+                || ($tokens[$index + 4]->text ?? null) !== ';'
+                || !$literal->is(T_CONSTANT_ENCAPSED_STRING) || !preg_match('~^([\'\"])(/[a-zA-Z0-9._/-]+)\\1$~D', $literal->text, $match)) {
+                continue;
+            }
+            if ($base->is(T_DIR)) {
+                $directory = dirname($path);
+            } elseif ($base->is(T_STRING) && $base->text === 'CMS_DIR') {
+                $directory = $cmsRoot;
+            } else {
+                continue;
+            }
+            if (!is_file($directory . $match[2])) {
+                return 'cms/' . $relative . ' requires a file missing from the staged engine: ' . ltrim($match[2], '/') . '.';
+            }
+        }
+        return null;
     }
 }

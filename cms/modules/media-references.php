@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/front-matter.php';
 
 final class PagecoreMediaReferences {
     public static function destinations($markdown) {
@@ -13,6 +14,9 @@ final class PagecoreMediaReferences {
     }
 
     public static function matches($markdown, array $urls) {
-        return (bool) array_intersect(self::destinations($markdown), array_values(array_filter($urls, 'strlen')));
+        $content = PagecoreFrontMatter::parse($markdown);
+        $destinations = self::destinations($content['body']);
+        if (!empty($content['meta']['image'])) { $destinations[] = $content['meta']['image']; }
+        return (bool) array_intersect($destinations, array_values(array_filter($urls, 'strlen')));
     }
 }

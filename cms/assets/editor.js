@@ -59,12 +59,23 @@
         media.target = '_blank';
         media.rel = 'noopener';
         bar.appendChild(media);
-        var out = h('a', null, 'Log out');
+        var out = h('button', 'cms-toolbar-logout', 'Log out');
+        out.type = 'button';
         out.prepend(icon('logout'));
+        var logoutStatus = h('span', 'cms-logout-status');
+        logoutStatus.setAttribute('role', 'status');
         out.addEventListener('click', function () {
-            CLIENT.post('logout').then(function () { location.href = CFG.site; });
+            out.disabled = true;
+            logoutStatus.textContent = '';
+            CLIENT.post('logout').then(function () {
+                location.href = CFG.site;
+            }).catch(function (err) {
+                logoutStatus.textContent = err.message;
+                out.disabled = false;
+            });
         });
         bar.appendChild(out);
+        bar.appendChild(logoutStatus);
         document.body.appendChild(bar);
     }
 
@@ -81,13 +92,6 @@
         if (actions && actions.parentNode === regionEl) actions.remove();
         regionEl.innerHTML = html || '<p class="cms-empty">(empty content — click to edit)</p>';
         if (actions) regionEl.appendChild(actions);
-    }
-
-    function inlineMarkdown(state) {
-        // A no-op save must retain the exact source, including reference
-        // definitions and Markdown syntax that has no visible representation.
-        if (regionContentHtml(state.region) === state.editingHtml) return state.markdown;
-        return window.PagecoreEditorState.inlineMarkdown(state.region);
     }
 
     function enableInlineSurfaces(state) {
@@ -134,6 +138,7 @@
     }
 
     function leaveInline(state, html) {
+        state.generation += 1;
         state.active = false;
         state.ready = false;
         state.busy = false;
@@ -157,6 +162,7 @@
 
     function beginInline(state) {
         if (state.active) return;
+        var generation = ++state.generation;
         state.active = true;
         state.ready = false;
         state.originalHtml = regionContentHtml(state.region);
@@ -168,14 +174,14 @@
         state.status.textContent = 'Loading…';
         state.region.setAttribute('aria-busy', 'true');
         apiGet(state.key).then(function (res) {
-            if (!state.active) return;
+            if (generation !== state.generation) return;
             state.revision = res.revision || 'missing';
             state.markdown = res.markdown || '';
             state.originalHtml = res.html || '';
             replaceRegionContent(state.region, state.originalHtml);
             enableInlineSurfaces(state);
         }).catch(function (err) {
-            if (!state.active) return;
+            if (generation !== state.generation) return;
             state.region.removeAttribute('aria-busy');
             state.status.textContent = err.message || 'Could not load content.';
             state.status.classList.add('cms-inline-error');
@@ -184,9 +190,15 @@
 
     function saveInline(state) {
         if (!state.active || !state.ready || state.busy) return;
+        var unchanged = regionContentHtml(state.region) === state.editingHtml;
+        if (unchanged && state.revision !== 'missing') {
+            leaveInline(state, state.originalHtml);
+            state.edit.focus();
+            return;
+        }
         var markdown;
         try {
-            markdown = inlineMarkdown(state);
+            markdown = unchanged ? state.markdown : window.PagecoreEditorState.inlineMarkdown(state.region);
         } catch (err) {
             state.status.textContent = err.message;
             state.status.classList.add('cms-inline-error');
@@ -199,7 +211,6 @@
         state.status.classList.remove('cms-inline-error');
         state.status.textContent = 'Saving…';
         var expectedContent = window.PagecoreEditorState.inlineContentSignature(state.region);
-        var unchanged = regionContentHtml(state.region) === state.editingHtml;
         // Freeze the submitted snapshot until validation and publishing finish.
         state.surfaces.forEach(function (surface) { surface.setAttribute('contenteditable', 'false'); });
         var validation = unchanged ? Promise.resolve() : api('preview', { markdown: markdown }).then(function (preview) {
@@ -254,7 +265,7 @@
             var state = {
                 region: el, key: el.getAttribute('data-cms-key'), actions: actions,
                 save: save, cancel: cancel, edit: btn, status: status,
-                active: false, ready: false, busy: false, originalHtml: '', revision: 'missing'
+                active: false, ready: false, busy: false, generation: 0, originalHtml: '', revision: 'missing'
             };
             el._cmsInlineActions = actions;
             el._cmsInlineState = state;
@@ -307,24 +318,24 @@
     }
 
     /* ------------------------------------------------------ editor panel */
-    var panel = null;
+    var activePanel = null;
 
-    function closeEditor(force) {
-        if (!panel) return;
+    function closeEditor(panel, force) {
+        if (activePanel !== panel) return;
         if (!force && panel._dirty && !confirm('Discard unsaved changes?')) return;
         document.removeEventListener('keydown', panel._keys);
         if (panel._dialog) panel._dialog.deactivate();
         window.cmsInsertMedia = null;
         panel._overlay.remove();
         panel.remove();
-        panel = null;
+        activePanel = null;
     }
 
     function openEditor(regionEl, opener) {
         if (regionEl._cmsInlineState && regionEl._cmsInlineState.active) {
             cancelInline(regionEl._cmsInlineState, false);
         }
-        if (panel) closeEditor(true);
+        if (activePanel) closeEditor(activePanel, true);
         var key = regionEl.getAttribute('data-cms-key');
         var isPost = key.indexOf('post:') === 0;
         var isPage = regionEl.getAttribute('data-cms-page') === '1';
@@ -332,11 +343,13 @@
         var currentDraft = null;
         var publishedRevision = 'missing';
         var busy = false;
+        var editGeneration = 0;
 
         var overlay = h('div', 'cms-overlay');
-        overlay.addEventListener('click', function () { closeEditor(false); });
+        overlay.addEventListener('click', function () { closeEditor(panel, false); });
 
-        panel = h('div', 'cms-panel ' + (hasMeta ? 'cms-panel-post' : 'cms-panel-region'));
+        var panel = h('div', 'cms-panel ' + (hasMeta ? 'cms-panel-post' : 'cms-panel-region'));
+        activePanel = panel;
         panel._overlay = overlay;
         panel._dirty = false;
         panel.setAttribute('aria-labelledby', 'cms-editor-title');
@@ -353,7 +366,7 @@
         close.setAttribute('aria-label', 'Close editor');
         close.appendChild(icon('close'));
         close.type = 'button';
-        close.addEventListener('click', function () { closeEditor(false); });
+        close.addEventListener('click', function () { closeEditor(panel, false); });
         head.appendChild(close);
         panel.appendChild(head);
 
@@ -397,7 +410,8 @@
                     input.type = 'text';
                 }
                 input.setAttribute('aria-label', def[1]);
-                input.addEventListener('input', function () { panel._dirty = true; });
+                input.disabled = true;
+                input.addEventListener('input', markDirty);
                 field.appendChild(input);
                 metaInputs[def[0]] = input;
                 meta.appendChild(field);
@@ -451,10 +465,12 @@
         ].forEach(function (def) {
             var format = h('button', 'cms-format-btn');
             format.type = 'button';
+            format.disabled = true;
             format.title = def[1];
             format.setAttribute('aria-label', def[1]);
             format.appendChild(icon(def[0]));
             format.addEventListener('click', function () {
+                if (ta.disabled) return;
                 var start = ta.selectionStart;
                 var end = ta.selectionEnd;
                 var selected = ta.value.slice(start, end);
@@ -498,8 +514,9 @@
         discardBtn.type = 'button';
         var cancel = h('button', 'cms-btn cms-btn-ghost', 'Cancel');
         cancel.type = 'button';
-        cancel.addEventListener('click', function () { closeEditor(false); });
+        cancel.addEventListener('click', function () { closeEditor(panel, false); });
         var status = h('span', 'cms-status', '');
+        status.setAttribute('role', 'status');
         foot.appendChild(draftBtn);
         foot.appendChild(publishBtn);
         foot.appendChild(mediaBtn);
@@ -515,10 +532,25 @@
             opener: opener,
             initialFocus: close,
             permittedElements: [overlay],
-            onRequestClose: function () { closeEditor(false); }
+            onRequestClose: function () { closeEditor(panel, false); }
         });
 
+        function isOpen() {
+            return activePanel === panel;
+        }
+        function canMutate() {
+            return isOpen() && !busy && !ta.disabled;
+        }
+        function markDirty() {
+            editGeneration += 1;
+            panel._dirty = true;
+        }
+        function markSaved(generation) {
+            panel._dirty = editGeneration !== generation;
+            return !panel._dirty;
+        }
         function setStatus(text, isError) {
+            if (!isOpen()) return;
             status.className = isError ? 'cms-status cms-err' : 'cms-status';
             status.textContent = text || '';
         }
@@ -529,6 +561,9 @@
             previewBtn.disabled = disabled;
             publishBtn.disabled = disabled;
             discardBtn.disabled = disabled || !currentDraft;
+            Array.prototype.forEach.call(revisions.querySelectorAll('button'), function (button) {
+                button.disabled = disabled;
+            });
             // Keep the dedicated upload control in sync with saves and the initial content load.
             if (featuredFileInput) { featuredFileInput.disabled = disabled; }
             if (featuredDrop) {
@@ -539,10 +574,10 @@
         }
         function setBusy(value) {
             busy = value;
-            syncButtons();
+            if (isOpen()) syncButtons();
         }
         window.cmsInsertMedia = function (markdown) {
-            if (!markdown) { return; }
+            if (!isOpen() || ta.disabled || !markdown) { return; }
             insertAtCaret(ta, markdown);
             setStatus('Inserted file from media library.');
         };
@@ -561,13 +596,15 @@
             };
         }
         function currentPayload(target) {
-            var revision = target === 'draft'
-                ? (currentDraft && currentDraft.revision ? currentDraft.revision : 'missing')
-                : publishedRevision;
+            var revision = target === 'draft' ? draftRevision() : publishedRevision;
             var out = { key: key, markdown: ta.value, revision: revision };
+            if (target === 'published') { out.draft_revision = draftRevision(); }
             var meta = currentMeta();
             Object.keys(meta).forEach(function (k) { out[k] = meta[k]; });
             return out;
+        }
+        function draftRevision() {
+            return currentDraft && currentDraft.revision ? currentDraft.revision : 'missing';
         }
         function setMeta(meta) {
             if (!hasMeta || !metaInputs) { return; }
@@ -612,7 +649,7 @@
             replaceRegionHtml(payload.html || '');
             if (hasMeta && payload.meta) {
                 var h1 = document.querySelector('main h1');
-                if (h1 && payload.meta.title) { h1.textContent = payload.meta.title; }
+                if (h1 && !regionEl.contains(h1) && payload.meta.title) { h1.textContent = payload.meta.title; }
                 if (isPage && payload.meta.title) { document.title = payload.meta.title; }
             }
         }
@@ -627,6 +664,7 @@
                 row.appendChild(h('span', null, rev.label));
                 var restore = h('button', 'cms-revision-restore', 'Restore');
                 restore.type = 'button';
+                restore.disabled = !canMutate();
                 restore.addEventListener('click', function () { restoreRevision(rev.id, rev.label); });
                 row.appendChild(restore);
                 revisions.appendChild(row);
@@ -634,30 +672,37 @@
         }
         function loadRevisions() {
             apiGetAction('revisions', key).then(function (res) {
+                if (!isOpen()) return;
                 if (!res.ok) { throw new Error(res.error || 'Could not load revisions.'); }
                 renderRevisions(res.revisions || []);
             }).catch(function (err) {
+                if (!isOpen()) return;
                 revisions.innerHTML = '';
                 revisions.appendChild(h('p', 'cms-revisions-empty', err.message));
             });
         }
         function renderPreview() {
+            if (!isOpen() || ta.disabled) return;
             var request = STATE.beginPreview();
             CLIENT.post('preview', { markdown: ta.value }, { signal: request.signal }).then(function (res) {
-                if (STATE.isCurrentPreview(request.generation)) { preview.innerHTML = res.html; }
+                if (isOpen() && STATE.isCurrentPreview(request.generation)) { preview.innerHTML = res.html; }
             }).catch(function (err) {
-                if (err.name !== 'AbortError' && STATE.isCurrentPreview(request.generation)) { setStatus(err.message, true); }
+                if (isOpen() && err.name !== 'AbortError' && STATE.isCurrentPreview(request.generation)) { setStatus(err.message, true); }
             });
         }
         function saveDraft(openPreview) {
+            if (!canMutate()) return;
             var win = openPreview ? window.open('about:blank', '_blank') : null;
+            var generation = editGeneration;
             setBusy(true);
             setStatus('Saving draft…');
             return api('save-draft', currentPayload('draft')).then(function (res) {
-                if (!res.ok) { throw new Error(res.error || 'Could not save draft.'); }
-                panel._dirty = false;
+                if (!isOpen()) {
+                    if (win) win.close();
+                    return;
+                }
                 updateDraftState(res.draft);
-                setStatus('Draft saved.');
+                setStatus(markSaved(generation) ? 'Draft saved.' : 'Draft saved. Newer edits are unsaved.');
                 if (win && res.draft && res.draft.preview_url) {
                     win.location.href = res.draft.preview_url;
                 }
@@ -671,19 +716,24 @@
             });
         }
         function publishCurrent() {
+            if (!canMutate()) return;
+            var generation = editGeneration;
             setBusy(true);
             setStatus('Publishing…');
             api('publish', currentPayload('published')).then(function (res) {
-                if (!res.ok) { throw new Error(res.error || 'Could not publish.'); }
+                if (!isOpen()) return;
                 publishedRevision = res.revision || publishedRevision;
-                panel._dirty = false;
                 updateDraftState(null);
                 applyPayloadToPage(res);
+                if (!markSaved(generation)) {
+                    setStatus('Published. Newer edits are unsaved.');
+                    return;
+                }
                 if (isPage && res.url && res.url !== window.location.pathname) {
                     window.location.href = res.url + '#cms-edit';
                     return;
                 }
-                closeEditor(true);
+                closeEditor(panel, true);
             }).catch(function (err) {
                 setStatus(err.message, true);
             }).then(function () {
@@ -691,16 +741,20 @@
             });
         }
         function discardDraft() {
-            if (!currentDraft || !confirm('Discard the saved draft and return to the published version?')) { return; }
+            if (!canMutate() || !currentDraft || !confirm('Discard the saved draft and return to the published version?')) return;
+            var generation = editGeneration;
             setBusy(true);
             setStatus('Discarding draft…');
-            api('discard-draft', { key: key, revision: currentDraft.revision || 'missing' }).then(function (res) {
-                if (!res.ok) { throw new Error(res.error || 'Could not discard draft.'); }
-                fillEditor(res);
-                panel._dirty = false;
+            api('discard-draft', { key: key, revision: draftRevision() }).then(function (res) {
+                if (!isOpen()) return;
+                var clean = markSaved(generation);
+                if (clean) {
+                    fillEditor(res);
+                    publishedRevision = res.revision || publishedRevision;
+                    renderPreview();
+                }
                 updateDraftState(null);
-                renderPreview();
-                setStatus('Draft discarded.');
+                setStatus(clean ? 'Draft discarded.' : 'Draft discarded. Newer edits are unsaved.');
             }).catch(function (err) {
                 setStatus(err.message, true);
             }).then(function () {
@@ -708,19 +762,22 @@
             });
         }
         function restoreRevision(id, label) {
-            if (!confirm('Restore revision from ' + label + '? It will replace the published version.')) { return; }
+            if (!canMutate() || !confirm('Restore revision from ' + label + '? It will replace the published version.')) return;
+            var generation = editGeneration;
             setBusy(true);
             setStatus('Restoring revision…');
-            api('restore', { key: key, revision: id, expected_revision: publishedRevision }).then(function (res) {
-                if (!res.ok) { throw new Error(res.error || 'Could not restore revision.'); }
+            api('restore', { key: key, revision: id, expected_revision: publishedRevision, draft_revision: draftRevision() }).then(function (res) {
+                if (!isOpen()) return;
                 publishedRevision = res.revision || publishedRevision;
-                fillEditor(res);
+                var clean = markSaved(generation);
+                if (clean) {
+                    fillEditor(res);
+                    renderPreview();
+                }
                 applyPayloadToPage(res);
-                panel._dirty = false;
                 updateDraftState(null);
-                renderPreview();
                 loadRevisions();
-                setStatus('Revision restored.');
+                setStatus(clean ? 'Revision restored.' : 'Revision restored. Newer edits are unsaved.');
             }).catch(function (err) {
                 setStatus(err.message, true);
             }).then(function () {
@@ -730,34 +787,40 @@
 
         /* load current content */
         apiGet(key).then(function (res) {
-            if (!res.ok) { setStatus(res.error || 'Error', true); return; }
+            if (!isOpen()) return;
             publishedRevision = res.revision || 'missing';
             fillEditor(res.draft || res);
             ta.disabled = false;
             ta.placeholder = '';
+            if (metaInputs) {
+                Object.keys(metaInputs).forEach(function (name) { metaInputs[name].disabled = false; });
+            }
+            Array.prototype.forEach.call(formatBar.children, function (button) { button.disabled = false; });
             updateDraftState(res.draft || null);
             renderPreview();
             loadRevisions();
-        }).catch(function () {
-            setStatus('Network error while loading content.', true);
+        }).catch(function (err) {
+            setStatus(err.message, true);
         });
 
         /* preview (debounced server render) */
         var t = null;
         ta.addEventListener('input', function () {
-            panel._dirty = true;
+            markDirty();
             clearTimeout(t);
             t = setTimeout(renderPreview, 450);
         });
 
         /* uploads: paste + drag/drop */
         function uploadFile(file) {
-            if (!file) return;
+            if (!file || ta.disabled) return;
             STATE.enqueueUpload(function () {
+                if (!isOpen()) return;
                 setStatus('Uploading: ' + file.name + '…');
                 var fd = new FormData();
                 fd.append('file', file, file.name);
                 return api('upload', fd, true).then(function (res) {
+                    if (!isOpen()) return;
                     setStatus('Uploaded: ' + res.url);
                     insertAtCaret(ta, res.markdown);
                 });
@@ -793,7 +856,7 @@
 
         // Upload a featured image and immediately persist its URL in the post's draft metadata.
         function saveFeaturedImage(file) {
-            if (!file || !hasMeta || busy || ta.disabled) { return; }
+            if (!file || !hasMeta || !canMutate()) return;
             var validMime = file.type === 'image/jpeg' || file.type === 'image/png';
             var validExtension = /\.(jpe?g|png)$/i.test(file.name || '');
             if ((file.type && !validMime) || (!file.type && !validExtension)) {
@@ -810,18 +873,21 @@
             fd.append('file', file, file.name);
             // The shared endpoint receives the scope flag for JPEG/PNG-only server validation.
             fd.append('featured_image', '1');
+            var generation;
             api('upload', fd, true).then(function (upload) {
-                if (!upload.ok) { throw new Error(upload.error || 'Featured image upload failed.'); }
+                if (!isOpen()) return;
                 metaInputs.image.value = upload.url;
                 updateFeaturedImageDisplay();
-                panel._dirty = true;
+                markDirty();
+                generation = editGeneration;
                 setStatus('Saving featured image to draft…');
                 return api('save-draft', currentPayload('draft'));
             }).then(function (saved) {
-                if (!saved.ok) { throw new Error(saved.error || 'Could not save featured image to draft.'); }
-                panel._dirty = false;
+                if (!isOpen()) return;
                 updateDraftState(saved.draft);
-                setStatus('Featured image saved automatically to draft.');
+                setStatus(markSaved(generation)
+                    ? 'Featured image saved automatically to draft.'
+                    : 'Featured image saved automatically to draft. Newer edits are unsaved.');
             }).catch(function (err) {
                 setStatus(err.message || 'Network error while uploading featured image.', true);
             }).then(function () {
@@ -864,7 +930,7 @@
                 // Removing a selection keeps the existing asset intact and marks only page/post metadata as changed.
                 metaInputs.image.value = '';
                 updateFeaturedImageDisplay();
-                panel._dirty = true;
+                markDirty();
             });
         }
 
@@ -912,6 +978,8 @@
                 ok.type = 'button';
                 var no = h('button', 'cms-btn cms-btn-ghost', 'Cancel');
                 no.type = 'button';
+                var status = h('div', 'cms-status cms-err');
+                status.setAttribute('role', 'status');
                 var dialogController = null;
                 function closeModal() {
                     if (dialogController) dialogController.deactivate();
@@ -922,9 +990,13 @@
                     var title = input.value.trim();
                     if (!title) { input.focus(); return; }
                     ok.disabled = true;
+                    status.textContent = '';
                     api('create-post', { title: title, category: cat }).then(function (res) {
-                        if (!res.ok) { alert(res.error || 'Error'); ok.disabled = false; return; }
-                        location.href = res.url + '#cms-edit';
+                        if (dialogController.active) location.href = res.url + '#cms-edit';
+                    }).catch(function (err) {
+                        if (!dialogController.active) return;
+                        status.textContent = err.message;
+                        ok.disabled = false;
                     });
                 });
                 input.addEventListener('keydown', function (ev) {
@@ -932,6 +1004,7 @@
                 });
                 actions.appendChild(no); actions.appendChild(ok);
                 box.appendChild(actions);
+                box.appendChild(status);
                 modal.appendChild(box);
                 modal.setAttribute('aria-labelledby', modalTitle.id);
                 modal.addEventListener('click', function (ev) { if (ev.target === modal) closeModal(); });

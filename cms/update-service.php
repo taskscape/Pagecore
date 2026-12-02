@@ -136,8 +136,11 @@ function cms_update_run($unattended, $force = true) {
         return array('status' => 'disabled', 'message' => 'Updates are switched off for this instance.');
     }
     $state = cms_update_check($force);
-    if (!empty($state['throttled'])) {
-        return array('status' => 'throttled', 'message' => 'Checked too recently; try again later.');
+    $hasFreshFeed = !$unattended && $state['error'] === null && is_array($state['latest'])
+        && !PagecoreUpdateState::isStale($state, (int) cms_cfg('update_check_ttl_seconds', 21600));
+    if (!empty($state['throttled']) && !$hasFreshFeed) {
+        $retryAfter = max(1, (int) $state['last_attempt_at'] + (int) cms_cfg('update_cron_min_interval_seconds', 300) - time());
+        return array('status' => 'throttled', 'message' => 'Checked too recently. Try again in ' . $retryAfter . ' seconds.', 'retry_after' => $retryAfter);
     }
     if ($state['error'] !== null || !is_array($state['latest'])) {
         return array('status' => 'failed', 'message' => $state['error'] ? $state['error'] : 'No published version is known.');

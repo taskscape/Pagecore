@@ -42,8 +42,12 @@
     font: 600 12px/1.4 "Open Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
     box-shadow: 0 4px 16px rgba(0,0,0,.3);
 }
-.cms-toolbar a { color: #e8b9ad; text-decoration: none; cursor: pointer; }
-.cms-toolbar a:hover { text-decoration: underline; }
+.cms-toolbar :is(a, .cms-toolbar-logout) { color: #e8b9ad; text-decoration: none; cursor: pointer; }
+.cms-toolbar :is(a, .cms-toolbar-logout):hover { text-decoration: underline; }
+.cms-toolbar-logout { border: 0; background: none; font: inherit; }
+.cms-toolbar-logout:disabled { opacity: .6; cursor: default; }
+.cms-logout-status { color: #8c2f1c; }
+.cms-logout-status:empty { display: none; }
 .cms-version { color: #cfc8b9; }
 
 /* --- listing controls --------------------------------------------------- */
@@ -233,12 +237,12 @@
     display: grid; place-items: center; width: 29px; height: 29px; border-radius: 8px;
     background: var(--pc-accent); color: #fff; font-size: 17px;
 }
-.cms-toolbar a {
+.cms-toolbar :is(a, .cms-toolbar-logout) {
     display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 6px 9px;
     border-radius: 7px; color: #555550; text-decoration: none;
 }
-.cms-toolbar a:hover { background: #f1f1ee; color: #20201e; text-decoration: none; }
-.cms-toolbar a .material-symbols-rounded { font-size: 17px; }
+.cms-toolbar :is(a, .cms-toolbar-logout):hover { background: #f1f1ee; color: #20201e; text-decoration: none; }
+.cms-toolbar :is(a, .cms-toolbar-logout) .material-symbols-rounded { font-size: 17px; }
 .cms-version { padding-right: 5px; color: #9a9a94; font-size: 10px; }
 
 .cms-overlay { background: rgba(30,30,28,.42); backdrop-filter: blur(4px); }
@@ -271,7 +275,6 @@
 .cms-panel-region .cms-preview-label,
 .cms-panel-region .cms-preview,
 .cms-panel-region .cms-revisions { flex: 0 0 auto; }
-.cms-panel-region .cms-revisions { min-height: 46px; }
 .cms-draft-state { grid-area: state; padding: 10px 12px; border-color: #e2e2de; border-radius: 8px; background: #fff; color: #686863; }
 .cms-meta { grid-area: meta; display: grid; grid-template-columns: 1fr; align-content: start; gap: 13px; padding: 18px; border: 1px solid #e2e2de; border-radius: 10px; background: #fff; }
 .cms-meta .cms-field-wide { grid-column: auto; }
@@ -300,7 +303,7 @@
 .cms-preview-label { grid-area: preview-label; margin: 4px 0 -5px; color: #71716c; font-size: 10px; font-weight: 700; }
 .cms-revisions-label { grid-area: revisions-label; }
 .cms-preview { grid-area: preview; min-height: 100px; border: 1px solid #e2e2de; border-radius: 9px; padding: 18px; }
-.cms-revisions { grid-area: revisions; border-color: #e2e2de; border-radius: 9px; }
+.cms-revisions { grid-area: revisions; min-height: 52px; border-color: #e2e2de; border-radius: 9px; }
 .cms-revision-row { padding: 10px 12px; border-bottom-color: #ecece8; }
 .cms-revision-restore { border-color: #d2d2cc; border-radius: 7px; background: #fff; }
 .cms-panel-foot { gap: 8px; min-height: 66px; padding: 12px 22px; border-top-color: #e5e5e1; }
@@ -317,6 +320,7 @@
 .cms-modal-box h3 { font-size: 19px; letter-spacing: -.02em; }
 .cms-modal-label { display: block; margin-bottom: 6px; color: #71716c; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
 .cms-modal-box input { border-color: #d2d2cc; border-radius: 8px; }
+.cms-modal-box .cms-status:not(:empty) { margin-top: 10px; }
 
 @media (max-width: 760px) {
     .cms-edit-btn { display: inline-flex; min-height: 44px; align-items: center; }
@@ -324,7 +328,7 @@
     .cms-inline-btn { min-height: 44px; }
     .cms-toolbar { left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); overflow-x: auto; }
     .cms-toolbar-brand, .cms-version { display: none; }
-    .cms-toolbar a { min-height: 44px; flex: 0 0 auto; }
+    .cms-toolbar :is(a, .cms-toolbar-logout) { min-height: 44px; flex: 0 0 auto; }
     .cms-add-post { width: 100%; min-height: 48px; font-size: 14px; }
     .cms-panel { top: 0; right: 0; bottom: 0; width: 100vw; border: 0; border-radius: 0; }
     .cms-panel-head { min-height: 64px; padding: 10px 14px; }

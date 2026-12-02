@@ -12,15 +12,21 @@ $post = $posts . DIRECTORY_SEPARATOR . 'hello.md';
 file_put_contents($post, "---\ntitle: Hello\n---\nBody\n");
 
 try {
-    $manifest = PagecoreContentCache::manifestJson($posts);
-    content_cache_check($manifest !== false && PagecoreContentCache::manifestMatches($manifest, $posts), 'Fresh post manifest did not match.');
-    file_put_contents($post, "---\ntitle: Changed\n---\nBody changed\n");
-    touch($post, time() + 2);
+    $index = '[{"title":"Hello"}]';
+    $manifest = PagecoreContentCache::manifestJson(PagecoreContentCache::manifest($posts), $index);
+    content_cache_check($manifest !== false && PagecoreContentCache::manifestMatches($manifest, $index, $posts), 'Fresh post manifest did not match.');
+    content_cache_check(!PagecoreContentCache::manifestMatches($manifest, '[{"title":"Other"}]', $posts), 'A mismatched index payload was treated as fresh.');
+    $originalTime = filemtime($post);
+    $originalSize = filesize($post);
+    file_put_contents($post, "---\ntitle: Other\n---\nBody\n");
+    touch($post, $originalTime);
     clearstatcache(true, $post);
-    content_cache_check(!PagecoreContentCache::manifestMatches($manifest, $posts), 'An external in-place edit did not invalidate the manifest.');
-    $changedManifest = PagecoreContentCache::manifestJson($posts);
+    content_cache_check(filemtime($post) === $originalTime && filesize($post) === $originalSize, 'The fixture must preserve timestamps and sizes.');
+    content_cache_check(!PagecoreContentCache::manifestMatches($manifest, $index, $posts), 'An equal-length edit with the same timestamp did not invalidate the manifest.');
+    $changedIndex = '[{"title":"Other"}]';
+    $changedManifest = PagecoreContentCache::manifestJson(PagecoreContentCache::manifest($posts), $changedIndex);
     file_put_contents($posts . DIRECTORY_SEPARATOR . 'second.md', 'Second');
-    content_cache_check(!PagecoreContentCache::manifestMatches($changedManifest, $posts), 'A newly added post did not invalidate the manifest.');
+    content_cache_check(!PagecoreContentCache::manifestMatches($changedManifest, $changedIndex, $posts), 'A newly added post did not invalidate the manifest.');
     unlink($posts . DIRECTORY_SEPARATOR . 'second.md');
 
     $renderCount = 0;

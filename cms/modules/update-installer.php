@@ -86,9 +86,12 @@ final class PagecoreUpdateInstaller {
             $writableCms ? $this->cmsDirectory() : 'The PHP worker cannot replace the cms directory.');
         $checks[] = $this->check('private_state', 'Private state directory is usable', PagecoreUpdateState::ensureDirectory($this->stateDirectory),
             $this->stateDirectory);
-        $archiveSupport = PagecoreUpdateArchive::available();
+        $extension = is_array($feed) ? $this->archiveExtension($feed['archive_url']) : null;
+        $archiveSupport = PagecoreUpdateArchive::available($extension);
+        $archiveRequirement = $extension === '.zip' ? 'ZIP updates require ZipArchive.'
+            : ($extension === '.tar.gz' ? 'Tar.gz updates require PharData and zlib.' : 'Updates require ZipArchive, or PharData and zlib.');
         $checks[] = $this->check('archive_support', 'Archive support present', $archiveSupport,
-            $archiveSupport ? 'ZipArchive or PharData is available.' : 'Neither ZipArchive nor PharData is installed.');
+            $archiveSupport ? 'Archive support is available.' : $archiveRequirement);
         $transportSupport = PagecoreUpdateTransport::available();
         $checks[] = $this->check('transport', 'HTTPS client available', $transportSupport,
             $transportSupport ? 'curl or allow_url_fopen is available.' : 'Install curl or enable allow_url_fopen.');
@@ -204,10 +207,6 @@ final class PagecoreUpdateInstaller {
             $verification = PagecoreUpdateArchive::verify($tree, $manifest, $feed);
             if (!$verification->ok) { return $this->abort($work, 'verify', $verification->error, $from, $to); }
 
-            if (!$this->snapshot($installed)) {
-                return $this->abort($work, 'snapshot', 'Could not store a rollback snapshot of the current engine.', $from, $to);
-            }
-
             if (!$this->moveTree($tree . '/cms', $staged)) {
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'stage', 'Could not stage the new engine beside the current one.', $from, $to);
@@ -216,29 +215,39 @@ final class PagecoreUpdateInstaller {
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'preserve', 'Could not carry the existing configuration into the new engine.', $from, $to);
             }
+            foreach (array_keys($manifest['files']) as $relative) {
+                if (!str_starts_with($relative, 'cms/') || !str_ends_with(strtolower($relative), '.php')) { continue; }
+                $validationError = PagecoreUpdateArchive::phpValidationError($staged, substr($relative, 4));
+                if ($validationError !== null) {
+                    PagecoreUpdateFiles::removeTree($staged);
+                    return $this->abort($work, 'validate', $validationError, $from, $to);
+                }
+            }
+            if (!$this->snapshot($installed)) {
+                PagecoreUpdateFiles::removeTree($staged);
+                return $this->abort($work, 'snapshot', 'Could not store a rollback snapshot of the current engine.', $from, $to);
+            }
 
             // ---- Nothing below this line may require() a path inside cms/. ----
-            PagecoreUpdateState::setMaintenance($this->stateDirectory, $identifier);
+            if (!PagecoreUpdateState::setMaintenance($this->stateDirectory, $identifier)) {
+                PagecoreUpdateFiles::removeTree($staged);
+                return $this->abort($work, 'commit', 'Could not start the maintenance window.', $from, $to);
+            }
             $live = $this->cmsDirectory();
-            if (!@rename($live, $retired)) {
+            if (!$this->renameDirectory($live, $retired)) {
                 PagecoreUpdateState::clearMaintenance($this->stateDirectory);
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'commit', 'Could not retire the current engine directory.', $from, $to);
             }
-            if (!@rename($staged, $live)) {
-                @rename($retired, $live);
-                PagecoreUpdateState::clearMaintenance($this->stateDirectory);
-                PagecoreUpdateFiles::removeTree($staged);
-                return $this->abort($work, 'commit', 'Could not install the new engine directory; the previous one was restored.', $from, $to);
+            if (!$this->renameDirectory($staged, $live)) {
+                return $this->rollback($work, $staged, $retired, false, 'commit', 'Could not install the new engine directory.', $from, $to);
             }
 
-            $failure = $this->postcheck($live, $manifest);
+            clearstatcache(true);
+            try { $failure = $this->postcheck($live, $manifest); }
+            catch (Throwable $error) { $failure = 'Could not verify the installed engine.'; }
             if ($failure !== null) {
-                @rename($live, $staged);
-                @rename($retired, $live);
-                PagecoreUpdateState::clearMaintenance($this->stateDirectory);
-                PagecoreUpdateFiles::removeTree($staged);
-                return $this->abort($work, 'postcheck', $failure . ' The previous version was restored.', $from, $to);
+                return $this->rollback($work, $staged, $retired, true, 'postcheck', $failure, $from, $to);
             }
 
             if (function_exists('opcache_reset')) { @opcache_reset(); }
@@ -259,6 +268,27 @@ final class PagecoreUpdateInstaller {
         return new PagecoreUpdateOutcome(false, 'failed', $message, $stage, $from, $to);
     }
 
+    private function renameDirectory($source, $destination) {
+        $rename = $this->option('rename_directory', 'rename');
+        try { return (bool) @$rename($source, $destination); }
+        catch (Throwable $error) { return false; }
+    }
+
+    private function rollback($work, $staged, $retired, $installedReplacement, $stage, $failure, $from, $to) {
+        $live = $this->cmsDirectory();
+        $replacementMoved = !$installedReplacement || $this->renameDirectory($live, $staged);
+        $restored = $replacementMoved && $this->renameDirectory($retired, $live);
+        clearstatcache(true);
+        if (!$restored || !PagecoreUpdateArchive::parses($live . '/engine.php')) {
+            $location = is_dir($retired) ? ' The previous engine is in ' . basename($retired) . '.' : '';
+            return $this->abort($work, 'rollback', $failure . ' Automatic rollback failed.' . $location . ' Restore a working CMS before resuming updates.', $from, $to);
+        }
+
+        PagecoreUpdateState::clearMaintenance($this->stateDirectory);
+        PagecoreUpdateFiles::removeTree($staged);
+        return $this->abort($work, $stage, $failure . ' The previous version was restored.', $from, $to);
+    }
+
     private function transport() {
         if ($this->transport === null) {
             $this->transport = new PagecoreUpdateTransport(array(
@@ -275,7 +305,7 @@ final class PagecoreUpdateInstaller {
 
     private function archiveExtension($url) {
         $path = (string) parse_url($url, PHP_URL_PATH);
-        return substr($path, -7) === '.tar.gz' ? '.tar.gz' : '.zip';
+        return str_ends_with(strtolower($path), '.tar.gz') ? '.tar.gz' : '.zip';
     }
 
     private function snapshot(array $installed) {

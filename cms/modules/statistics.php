@@ -2,6 +2,7 @@
 
 final class PagecoreStatistics {
     public const MIN_VISIBLE_SECONDS = 15;
+    public const TICKET_LIFETIME_SECONDS = 86400;
     public const RETENTION_DAYS = 730;
     public const COOKIE_LIFETIME = 31536000;
 

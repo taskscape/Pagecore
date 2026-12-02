@@ -21,6 +21,7 @@ function cms_statistics_tracker(string $kind, string $key, string $title, string
         'key' => $key,
         'title' => substr(trim($title), 0, 255) ?: $key,
         'issued' => time(),
+        'nonce' => bin2hex(random_bytes(12)),
     ), JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
     $ticket = $payload . '.' . hash_hmac('sha256', $payload, $secret);
 
@@ -28,6 +29,7 @@ function cms_statistics_tracker(string $kind, string $key, string $title, string
         . ' data-pagecore-read-url="' . htmlspecialchars(cms_admin_url('statistics-read.php'), ENT_QUOTES, 'UTF-8') . '"'
         . ' data-ticket="' . htmlspecialchars($ticket, ENT_QUOTES, 'UTF-8') . '"'
         . ' data-content="' . htmlspecialchars($selector, ENT_QUOTES, 'UTF-8') . '"'
+        . ' data-ticket-lifetime="' . PagecoreStatistics::TICKET_LIFETIME_SECONDS . '"'
         . ' data-seconds="' . PagecoreStatistics::MIN_VISIBLE_SECONDS . '"></script>';
 }
 
@@ -40,7 +42,7 @@ function cms_statistics_read_ticket(string $ticket, string $secret, int $now): ?
     $target = $payload !== false ? json_decode($payload, true) : null;
     if (!is_array($target) || !isset($target['issued'])) { return null; }
     $age = $now - $target['issued'];
-    return $age < PagecoreStatistics::MIN_VISIBLE_SECONDS || $age > 86400 ? null : $target;
+    return $age < PagecoreStatistics::MIN_VISIBLE_SECONDS || $age > PagecoreStatistics::TICKET_LIFETIME_SECONDS ? null : $target;
 }
 
 function cms_statistics_public_post(string $key): bool {
@@ -63,8 +65,8 @@ function cms_statistics_path(string $relative): string {
 function cms_statistics_check_rate(string $source, int $minute): bool {
     return cms_with_resource_lock('statistics-rate', static function () use ($source, $minute): bool {
         $file = cms_statistics_path('.state/statistics-rate.json');
-        $state = is_file($file) ? json_decode((string) file_get_contents($file), true, 16, JSON_THROW_ON_ERROR) : array();
-        if (($state['minute'] ?? 0) > $minute) { return false; }
+        $state = cms_statistics_rate_state($file);
+        if ($state !== null && $state['minute'] > $minute) { return false; }
         $counts = ($state['minute'] ?? null) === $minute ? $state['counts'] : array();
         if (($counts[$source] ?? 0) >= 120 || (!isset($counts[$source]) && count($counts) >= 4096)) { return false; }
         $counts[$source] = ($counts[$source] ?? 0) + 1;
@@ -72,6 +74,22 @@ function cms_statistics_check_rate(string $source, int $minute): bool {
         if (!cms_atomic_write($file, $next . "\n")) { throw new RuntimeException('Could not update the statistics rate limit.'); }
         return true;
     });
+}
+
+/** Recover disposable counters while the caller holds the shared rate lock. */
+function cms_statistics_rate_state(string $file): ?array {
+    if (!file_exists($file)) { return null; }
+    $raw = is_file($file) ? @file_get_contents($file) : false;
+    if ($raw === false) { throw new RuntimeException('Could not read the statistics rate limit.'); }
+
+    $state = json_decode($raw, true, 16);
+    if (is_array($state) && is_int($state['minute'] ?? null) && $state['minute'] >= 0
+        && is_array($state['counts'] ?? null) && count($state['counts']) <= 4096
+        && array_filter($state['counts'], static fn ($count) => !is_int($count) || $count < 1 || $count > 120) === array()) {
+        return $state;
+    }
+    error_log('Pagecore reset malformed statistics rate-limit state.');
+    return null;
 }
 
 function cms_statistics_record(string $relative, array $entry, DateTimeImmutable $now): void {

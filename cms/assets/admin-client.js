@@ -24,7 +24,7 @@
       var method = options.method || 'POST';
       var query = new URLSearchParams(options.query || {});
       query.set('action', action);
-      var headers = { 'X-CMS-Token': config.token || '' };
+      var headers = { 'Accept': 'application/json', 'X-CMS-Token': config.token || '' };
       var body = options.form || null;
       if (!body && options.data) {
         body = new URLSearchParams();

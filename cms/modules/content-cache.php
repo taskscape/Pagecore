@@ -2,32 +2,35 @@
 require_once __DIR__ . '/json-policy.php';
 
 final class PagecoreContentCache {
-    /** Return a stable relative-path => mtime:size manifest without reading post bodies. */
+    /** Fingerprint the actual Markdown bytes, including external in-place edits. */
     public static function manifest($postsDirectory) {
         $files = array();
         if (!is_dir($postsDirectory)) { return $files; }
-        foreach (glob(rtrim($postsDirectory, '/\\') . DIRECTORY_SEPARATOR . '*.md') ?: array() as $path) {
-            $mtime = filemtime($path);
-            $size = filesize($path);
-            if ($mtime === false || $size === false) { return null; }
-            $files[basename($path)] = (string) $mtime . ':' . (string) $size;
+        $paths = glob(rtrim($postsDirectory, '/\\') . DIRECTORY_SEPARATOR . '*.md', GLOB_ERR);
+        if ($paths === false) { return null; }
+        foreach ($paths as $path) {
+            if (!is_file($path)) { continue; }
+            $hash = @hash_file('sha256', $path);
+            if ($hash === false) { return null; }
+            $files[basename($path)] = $hash;
         }
         ksort($files, SORT_STRING);
         return $files;
     }
 
-    public static function manifestMatches($json, $postsDirectory) {
+    public static function manifestMatches($json, $index, $postsDirectory) {
         $decoded = PagecoreJsonPolicy::decodeObject((string) $json);
         $stored = $decoded->ok ? $decoded->value : null;
-        if (!is_array($stored) || !isset($stored['version'], $stored['files']) || $stored['version'] !== 1 || !is_array($stored['files'])) { return false; }
-        $current = self::manifest($postsDirectory);
-        return is_array($current) && $stored['files'] === $current;
+        if (!is_array($stored) || ($stored['version'] ?? null) !== 2
+            || !is_array($stored['files'] ?? null) || !is_string($stored['index_hash'] ?? null)
+            || !hash_equals($stored['index_hash'], hash('sha256', $index))) { return false; }
+        return $postsDirectory === null || $stored['files'] === self::manifest($postsDirectory);
     }
 
-    public static function manifestJson($postsDirectory) {
-        $files = self::manifest($postsDirectory);
-        if (!is_array($files)) { return false; }
-        try { return PagecoreJsonPolicy::encodeStrict(array('version' => 1, 'files' => $files)); }
+    public static function manifestJson(array $files, $index) {
+        try {
+            return PagecoreJsonPolicy::encodeStrict(array('version' => 2, 'files' => $files, 'index_hash' => hash('sha256', $index)));
+        }
         catch (Throwable $error) { return false; }
     }
 

@@ -124,7 +124,15 @@ test('statistics counts engaged public readers and keeps the report private', as
     const visitor = await context.newPage();
     await visitor.goto('/sample-site/');
     await expect(visitor.locator(tracker)).toHaveCount(1);
-    const contactRead = visitor.waitForResponse(response => response.url().endsWith(collector), { timeout: 25_000 });
+    let deliveryAttempts = 0;
+    const collectorRoute = `**${collector}`;
+    await visitor.route(collectorRoute, async route => {
+      deliveryAttempts += 1;
+      if (deliveryAttempts === 1) return route.fulfill({ status: 503 });
+      if (deliveryAttempts === 2) return route.abort('failed');
+      return route.continue();
+    });
+    const contactRead = visitor.waitForResponse(response => response.url().endsWith(collector) && response.status() === 204, { timeout: 25_000 });
     await visitor.goto('/sample-site/contact.php');
     const ticket = await visitor.locator(tracker).getAttribute('data-ticket');
     const early = await context.request.post(collector, {
@@ -139,8 +147,22 @@ test('statistics counts engaged public readers and keeps the report private', as
     expect(crossOrigin.status()).toBe(403);
     expect(fs.existsSync(contactFile)).toBe(false);
     expect((await contactRead).status()).toBe(204);
+    expect(deliveryAttempts).toBe(3);
+    await visitor.unroute(collectorRoute);
     expect(fs.existsSync(contactFile)).toBe(true);
     expect(fs.existsSync(path.join(workingContent, 'pages', 'home', '.readers.jsonl'))).toBe(false);
+
+    const writtenContact = fs.readFileSync(contactFile, 'utf8');
+    const [readerCookie] = (await context.cookies(new URL(collector, baseURL).href)).filter(cookie => cookie.name.endsWith('_READER'));
+    expect(readerCookie).toBeTruthy();
+    await context.clearCookies({ name: readerCookie.name });
+    const replay = await context.request.post(collector, {
+      headers: { Origin: new URL(baseURL).origin, 'Content-Type': 'text/plain' },
+      data: ticket
+    });
+    expect(replay.status()).toBe(204);
+    expect(fs.readFileSync(contactFile, 'utf8')).toBe(writtenContact);
+    expect((await context.cookies(new URL(collector, baseURL).href)).find(cookie => cookie.name === readerCookie.name)?.value).toBe(readerCookie.value);
 
     await visitor.goto('/sample-site/post/launch-notes/');
     await visitor.locator('article .prose').evaluate(element => { element.style.minHeight = '2400px'; });
@@ -677,17 +699,17 @@ test('published Markdown escapes executable HTML and unsafe links by default', a
 test('editor can see the installed Pagecore version', async ({ page }) => {
   await login(page);
 
-  await expect(page.locator('.cms-toolbar')).toContainText('Pagecore 2.55.0');
+  await expect(page.locator('.cms-toolbar')).toContainText('Pagecore 2.56.0');
   // A source checkout carries no build stamp, so the asset token stays the
   // bare version; a release stamps it with the commit as well.
-  await expect(page.locator('link[href="/cms/assets/editor.css?v=2.55.0"]')).toHaveCount(1);
+  await expect(page.locator('link[href="/cms/assets/editor.css?v=2.56.0"]')).toHaveCount(1);
 
   const version = await page.request.get('/cms/api.php?action=version');
   expect(version.ok()).toBeTruthy();
-  expect((await version.json()).version).toBe('2.55.0');
+  expect((await version.json()).version).toBe('2.56.0');
 
   await page.goto('/cms/content.php');
-  await expect(page.getByText('Pagecore 2.55.0')).toBeVisible();
+  await expect(page.getByText('Pagecore 2.56.0')).toBeVisible();
 });
 
 test('update page reports the build and never offers to write without opt-in', async ({ page }) => {
@@ -695,7 +717,7 @@ test('update page reports the build and never offers to write without opt-in', a
 
   await page.goto('/cms/update.php');
   await expect(page.getByRole('heading', { name: 'Updates', exact: true })).toBeVisible();
-  await expect(page.getByText('2.55.0').first()).toBeVisible();
+  await expect(page.getByText('2.56.0').first()).toBeVisible();
 
   // update_apply defaults to false, so no write path is offered anywhere.
   await expect(page.locator('#apply-update')).toHaveCount(0);
@@ -709,7 +731,7 @@ test('update page reports the build and never offers to write without opt-in', a
   const body = await status.json();
   expect(body.ok).toBe(true);
   expect(body.can_apply).toBe(false);
-  expect(body.installed).toContain('2.55.0');
+  expect(body.installed).toContain('2.56.0');
 
   // Applying is refused while update_apply is off, whatever the caller asks for.
   const apply = await page.request.post('/cms/api.php?action=update-apply', {
@@ -1256,7 +1278,6 @@ test('editor saves a draft, previews it, publishes, and restores a backup', asyn
 
   panel = await openEditor(page, 'home/hero');
   await expect(panel.locator('textarea')).toHaveValue(/Draft-only headline/);
-  page.once('dialog', dialog => dialog.accept());
   await panel.getByRole('button', { name: 'Publish' }).click();
   await expect(page.getByRole('heading', { name: 'Draft-only headline' })).toBeVisible();
 
@@ -1406,7 +1427,6 @@ test('media library searches assets, edits metadata, inserts existing media, and
 
   await expect(panel.locator('textarea')).toHaveValue(/Edited library logo/);
   await expect(panel.locator('textarea')).toHaveValue(/Edited caption from Playwright/);
-  page.once('dialog', dialog => dialog.accept());
   await panel.getByRole('button', { name: 'Publish' }).click();
   await expect(page.locator('main img[alt="Edited library logo"]')).toBeVisible();
 
@@ -1630,7 +1650,7 @@ test('dialogs trap keyboard focus, make the background inert, and restore their 
   const editButton = editableRegion.locator('.cms-edit-btn');
   await editableRegion.hover();
   await editButton.click();
-  const editorDialog = page.getByRole('dialog', { name: 'Edit content' });
+  const editorDialog = page.getByRole('dialog', { name: 'Edit page' });
   await expect(editorDialog).toBeVisible();
   await expect(editorDialog.locator('.cms-textarea')).toBeEnabled();
   await expect(editorDialog.getByRole('button', { name: 'Close editor' })).toBeFocused();
@@ -1650,4 +1670,209 @@ test('dialogs trap keyboard focus, make the background inert, and restore their 
   await page.keyboard.press('Escape');
   await expect(listingDialog).toHaveCount(0);
   await expect(listingOpener).toBeFocused();
+});
+
+async function holdApiResponse(page, action) {
+  let arrived;
+  let release;
+  const request = new Promise(resolve => { arrived = resolve; });
+  const pending = new Promise(resolve => { release = resolve; });
+  let intercepted = false;
+  await page.route(url => url.pathname === '/cms/api.php' && url.searchParams.get('action') === action, async route => {
+    if (intercepted) return route.fallback();
+    intercepted = true;
+    const response = await route.fetch();
+    arrived(route.request());
+    await pending;
+    await route.fulfill({ response });
+  });
+  return { request, release };
+}
+
+test('editor preserves a draft created after it opened and when inline save is unchanged', async ({ page }) => {
+  await login(page);
+  const key = 'home/features';
+  const panel = await openEditor(page, key);
+  const original = await (await page.request.get('/cms/api.php?action=get&key=home%2Ffeatures')).json();
+  const token = await page.evaluate(() => window.CMS_CONFIG.token);
+  const saved = await page.request.post('/cms/api.php?action=save-draft', {
+    headers: { 'X-CMS-Token': token },
+    form: { key, markdown: '# Concurrent draft', revision: 'missing' }
+  });
+  expect(saved.ok()).toBe(true);
+
+  await panel.locator('.cms-textarea').fill('# Old editor tries to publish');
+  await panel.getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(panel.getByRole('status')).toContainText('changed after you opened it');
+  page.once('dialog', dialog => dialog.accept());
+  await panel.getByRole('button', { name: 'Close editor' }).click();
+
+  const region = page.locator('[data-cms-key="home/features"]');
+  await region.locator('h2').first().click();
+  await region.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(region.getByRole('button', { name: 'Save', exact: true })).toBeHidden();
+  const current = await (await page.request.get('/cms/api.php?action=get&key=home%2Ffeatures')).json();
+  expect(current.markdown).toBe(original.markdown);
+  expect(current.draft.markdown).toBe('# Concurrent draft');
+});
+
+test('a late publish response leaves the next editor and its unsaved text alone', async ({ page }) => {
+  await login(page);
+  const first = await openEditor(page, 'home/features');
+  await first.locator('.cms-textarea').fill('# First item published');
+  const publish = await holdApiResponse(page, 'publish');
+  await first.getByRole('button', { name: 'Publish', exact: true }).click();
+  await publish.request;
+  page.once('dialog', dialog => dialog.accept());
+  await first.getByRole('button', { name: 'Close editor' }).click();
+
+  const second = await openEditor(page, 'home/media');
+  await second.locator('.cms-textarea').fill('# Other item still unsaved');
+  const response = page.waitForResponse('/cms/api.php?action=publish');
+  publish.release();
+  expect((await response).ok()).toBe(true);
+  await second.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(second.getByRole('status')).toHaveText('Draft saved.');
+  await expect(second.locator('.cms-textarea')).toHaveValue('# Other item still unsaved');
+});
+
+test('draft shortcuts respect loading and busy states and delayed saves preserve newer edits', async ({ page }) => {
+  await login(page);
+  const writes = [];
+  page.on('request', request => {
+    if (new URL(request.url()).searchParams.get('action') === 'save-draft') {
+      writes.push(new URLSearchParams(request.postData()).get('markdown'));
+    }
+  });
+  const load = await holdApiResponse(page, 'get');
+  const region = page.locator('[data-cms-key="home/features"]');
+  await region.hover();
+  await region.locator('.cms-edit-btn').click();
+  await load.request;
+  const panel = page.getByRole('dialog', { name: 'Edit content' });
+  const markdown = panel.locator('.cms-textarea');
+  const save = panel.getByRole('button', { name: 'Save draft', exact: true });
+  await expect(markdown).toBeDisabled();
+  await page.keyboard.press('Control+s');
+  load.release();
+  await expect(markdown).toBeEnabled();
+
+  const first = await holdApiResponse(page, 'save-draft');
+  await markdown.fill('# Submitted snapshot');
+  await save.click();
+  await first.request;
+  await markdown.fill('# New edits during save');
+  await page.keyboard.press('Control+s');
+  first.release();
+  await expect(panel.getByRole('status')).toHaveText('Draft saved. Newer edits are unsaved.');
+  const confirmation = page.waitForEvent('dialog');
+  page.once('dialog', dialog => dialog.dismiss());
+  await panel.getByRole('button', { name: 'Close editor' }).click();
+  expect((await confirmation).message()).toBe('Discard unsaved changes?');
+  await expect(markdown).toHaveValue('# New edits during save');
+
+  await save.click();
+  await expect(panel.getByRole('status')).toHaveText('Draft saved.');
+  expect(writes).toEqual(['# Submitted snapshot', '# New edits during save']);
+  const current = await (await page.request.get('/cms/api.php?action=get&key=home%2Ffeatures')).json();
+  expect(current.draft.markdown).toBe('# New edits during save');
+});
+
+test('featured image autosave preserves edits typed while its draft save is pending', async ({ page }) => {
+  await login(page);
+  const panel = await openEditor(page, 'home/hero');
+  const markdown = panel.locator('.cms-textarea');
+  await markdown.fill('# Body sent with the image');
+  const save = await holdApiResponse(page, 'save-draft');
+  await panel.locator('input[type="file"]').setInputFiles(path.join(sampleRoot, 'fixtures', 'uploads', '2026', '07', 'featured-pagecore.png'));
+  await save.request;
+  await markdown.fill('# New text during image autosave');
+  save.release();
+  await expect(panel.getByRole('status')).toHaveText('Featured image saved automatically to draft. Newer edits are unsaved.');
+  const confirmation = page.waitForEvent('dialog');
+  page.once('dialog', dialog => dialog.dismiss());
+  await panel.getByRole('button', { name: 'Close editor' }).click();
+  expect((await confirmation).message()).toBe('Discard unsaved changes?');
+  await panel.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(panel.getByRole('status')).toHaveText('Draft saved.');
+  const current = await (await page.request.get('/cms/api.php?action=get&key=home%2Fhero')).json();
+  expect(current.draft.markdown.trim()).toBe('# New text during image autosave');
+  expect(current.draft.meta.image).toContain('.png');
+});
+
+test('a cancelled inline load cannot replace the next activation or its revision', async ({ page }) => {
+  await login(page);
+  const oldLoad = await holdApiResponse(page, 'get');
+  const region = page.locator('[data-cms-key="home/features"]');
+  const heading = region.locator('h2').first();
+  await heading.click();
+  await oldLoad.request;
+  await region.getByRole('button', { name: 'Cancel', exact: true }).click();
+  fs.writeFileSync(path.join(workingContent, 'pages', 'home', 'features.md'), '## Latest published content\n');
+
+  await heading.click();
+  await expect(heading).toHaveText('Latest published content');
+  await heading.fill('Typed after reopening');
+  const stale = page.waitForResponse(response => new URL(response.url()).searchParams.get('action') === 'get');
+  oldLoad.release();
+  await (await stale).finished();
+  await region.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(region.getByRole('button', { name: 'Save', exact: true })).toBeHidden();
+  const current = await (await page.request.get('/cms/api.php?action=get&key=home%2Ffeatures')).json();
+  expect(current.markdown).toContain('## Typed after reopening');
+});
+
+test('category post creation can retry after a transient failure without retyping the title', async ({ page }) => {
+  await login(page, '/sample-site/news/');
+  await page.route('**/cms/api.php?action=create-post', route => route.fulfill({
+    status: 503,
+    json: { ok: false, error: 'Temporary storage failure.' }
+  }), { times: 1 });
+  await page.locator('.cms-add-post[data-cms-category="news"]').click();
+  const modal = page.getByRole('dialog', { name: 'New post' });
+  await modal.getByLabel('Post title').fill('Post creation retry');
+  const create = modal.getByRole('button', { name: 'Create', exact: true });
+  await create.click();
+  await expect(modal.getByRole('status')).toHaveText('Temporary storage failure.');
+  await expect(modal.getByLabel('Post title')).toHaveValue('Post creation retry');
+  await expect(create).toBeEnabled();
+  await create.click();
+  await expect(page).toHaveURL(/\/post\/post-creation-retry\/#cms-edit$/);
+  const editor = page.getByRole('dialog', { name: 'Edit post' });
+  await expect(editor.locator('textarea')).toHaveValue(/Post content/);
+  await expect(editor.locator('.cms-preview')).toContainText('Post content');
+  await expect(editor.getByText('No saved revisions for this content.')).toBeVisible();
+});
+
+test('navigation save acknowledges the submitted revision and keeps newer JSON available', async ({ page }) => {
+  await login(page);
+  await page.goto('/cms/content.php');
+  await page.locator('[data-section]').filter({ has: page.locator('#nav-title') }).getByRole('button', { name: 'Expand' }).click();
+  const textarea = page.locator('#nav-json');
+  const nav = JSON.parse(await textarea.inputValue());
+  nav[0].label = 'Earlier label';
+  await textarea.fill(JSON.stringify(nav));
+  const pending = await holdApiResponse(page, 'save-nav');
+  const save = page.getByRole('button', { name: 'Save navigation' });
+  await save.click();
+  await pending.request;
+  nav[0].label = 'Later label';
+  const latest = JSON.stringify(nav);
+  await textarea.fill(latest);
+  pending.release();
+  await expect(page.locator('#nav-status')).toHaveText('Navigation saved. Newer edits are unsaved.');
+  await expect(textarea).toHaveValue(latest);
+  await save.click();
+  await expect(page.locator('#nav-status')).toHaveText('Navigation saved.');
+  const stored = JSON.parse(fs.readFileSync(path.join(workingContent, 'nav.json'), 'utf8'));
+  expect(stored[0].label).toBe('Later label');
+});
+
+test('toolbar logout navigates to the public site and ends the session', async ({ page }) => {
+  await login(page, '/sample-site/news/');
+  await page.getByRole('button', { name: 'Log out' }).click();
+  await expect(page).toHaveURL(/\/sample-site\/?$/);
+  await expect(page.locator('.cms-toolbar')).toHaveCount(0);
+  const response = await page.request.get('/cms/api.php?action=get&key=home%2Fhero');
+  expect(response.status()).toBe(401);
 });

@@ -21,7 +21,7 @@ define('CMS_LOADED', 1);
 
 define('CMS_DIR', __DIR__);
 require_once __DIR__ . '/runtime.php';
-define('PAGECORE_VERSION', '2.55.0');
+define('PAGECORE_VERSION', '2.56.0');
 $cmsConfigFile = defined('CMS_CONFIG_FILE') ? CMS_CONFIG_FILE : getenv('PAGECORE_CONFIG');
 // Shared hosts set these with `SetEnv` in .htaccess, which reaches getenv()
 // under mod_php/CGI but only $_SERVER under PHP-FPM. Read both so one
@@ -319,7 +319,7 @@ function cms_asset_url($filename) {
 /** Run a mutation while holding an advisory lock scoped to one logical resource. */
 function cms_with_resource_lock($resource, callable $callback) {
     $dir = cms_cfg('content_dir') . '/.locks';
-    if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) {
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
         throw new RuntimeException('Could not create the content lock directory.');
     }
     $path = $dir . '/' . hash('sha256', (string) $resource) . '.lock';
@@ -337,50 +337,48 @@ function cms_with_resource_lock($resource, callable $callback) {
 /** Write atomically while retaining a complete recoverable target on Windows failures. */
 function cms_atomic_write($path, $data) {
     $dir = dirname($path);
-    if (!is_dir($dir)) {
-        if (!mkdir($dir, 0775, true)) { return false; }
-    }
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) { return false; }
     $tmp = $path . '.' . bin2hex(random_bytes(4)) . '.tmp';
     $handle = fopen($tmp, 'xb');
     if ($handle === false) { return false; }
-    $written = fwrite($handle, $data);
-    if ($written === false || $written !== strlen($data) || !fflush($handle)) {
-        fclose($handle);
-        PagecoreOperationalBoundary::delete($tmp, 'atomic.cleanup');
-        return false;
-    }
-    if (function_exists('fsync')) { @fsync($handle); }
-    fclose($handle);
-    if (!empty($GLOBALS['PAGECORE_WRITE_FAILURES']) && is_array($GLOBALS['PAGECORE_WRITE_FAILURES'])) {
-        $match = array_search(basename($path), $GLOBALS['PAGECORE_WRITE_FAILURES'], true);
-        if ($match !== false) {
-            unset($GLOBALS['PAGECORE_WRITE_FAILURES'][$match]);
-            PagecoreOperationalBoundary::delete($tmp, 'atomic.injected_cleanup');
-            return false;
+    try {
+        try {
+            $written = fwrite($handle, $data);
+            if ($written === false || $written !== strlen($data) || !fflush($handle)) { return false; }
+            if (function_exists('fsync')) { @fsync($handle); }
+        } finally {
+            fclose($handle);
         }
-    }
-    $forceRecoveryPath = !empty($GLOBALS['PAGECORE_FORCE_RECOVERABLE_REPLACE']);
-    if (!$forceRecoveryPath && rename($tmp, $path)) { return true; }
+        if (!empty($GLOBALS['PAGECORE_WRITE_FAILURES']) && is_array($GLOBALS['PAGECORE_WRITE_FAILURES'])) {
+            $match = array_search(basename($path), $GLOBALS['PAGECORE_WRITE_FAILURES'], true);
+            if ($match !== false) {
+                unset($GLOBALS['PAGECORE_WRITE_FAILURES'][$match]);
+                return false;
+            }
+        }
+        $existing = is_file($path);
+        if (empty($GLOBALS['PAGECORE_FORCE_RECOVERABLE_REPLACE']) && ($existing ? @rename($tmp, $path) : rename($tmp, $path))) { return true; }
+        if (!$existing) { return false; }
 
-    // Windows cannot replace an existing target with rename(). Keep a complete
-    // recovery copy until the new file is known to be in place.
-    if (!is_file($path)) { PagecoreOperationalBoundary::delete($tmp, 'atomic.missing_cleanup'); return false; }
-    $recovery = $path . '.replace-' . bin2hex(random_bytes(4)) . '.bak';
-    if (!copy($path, $recovery)) { PagecoreOperationalBoundary::delete($tmp, 'atomic.recovery_cleanup'); return false; }
-    if (isset($GLOBALS['PAGECORE_ATOMIC_WRITE_FAILURE']) && $GLOBALS['PAGECORE_ATOMIC_WRITE_FAILURE'] === 'after-recovery') {
-        PagecoreOperationalBoundary::delete($tmp, 'atomic.replace_cleanup');
-        return false;
+        // Windows cannot always replace an existing target with rename().
+        // Keep a complete backup until the new file is known to be in place.
+        $recovery = $path . '.replace-' . bin2hex(random_bytes(4)) . '.bak';
+        if (!copy($path, $recovery)) { return false; }
+        if (($GLOBALS['PAGECORE_ATOMIC_WRITE_FAILURE'] ?? '') === 'after-recovery') { return false; }
+        if (!unlink($path)) { return false; }
+        try {
+            if (rename($tmp, $path)) {
+                PagecoreOperationalBoundary::delete($recovery, 'atomic.recovery_remove');
+                return true;
+            }
+            return false;
+        } finally {
+            // Retain the recovery copy if a failing filesystem prevents restoration.
+            if (!is_file($path)) { @rename($recovery, $path); }
+        }
+    } finally {
+        PagecoreOperationalBoundary::delete($tmp, 'atomic.cleanup');
     }
-    if (!unlink($path)) { PagecoreOperationalBoundary::delete($tmp, 'atomic.target_cleanup'); return false; }
-    if (rename($tmp, $path)) {
-        PagecoreOperationalBoundary::delete($recovery, 'atomic.recovery_remove');
-        return true;
-    }
-    // Best-effort restoration preserves the old complete file. If restoration
-    // is blocked, the uniquely named recovery copy remains for an operator.
-    if (!is_file($path)) { @rename($recovery, $path); }
-    PagecoreOperationalBoundary::delete($tmp, 'atomic.final_cleanup');
-    return false;
 }
 
 /** Capture complete file values so a multi-file mutation can be rolled back. */
@@ -399,30 +397,37 @@ function cms_file_snapshot(array $paths) {
 function cms_restore_file_snapshot(array $snapshot) {
     $ok = true;
     foreach ($snapshot as $path => $state) {
-        if ($state['exists']) {
-            if (!cms_atomic_write($path, $state['data'])) { $ok = false; }
-        } elseif (is_file($path) && !PagecoreOperationalBoundary::delete($path, 'snapshot.restore.delete', false)->ok) {
+        try {
+            if ($state['exists']) {
+                if (is_file($path) && @file_get_contents($path) === $state['data']) { continue; }
+                if (!cms_atomic_write($path, $state['data'])) { $ok = false; }
+            } elseif (is_file($path) && !PagecoreOperationalBoundary::delete($path, 'snapshot.restore.delete', false)->ok) {
+                $ok = false;
+            }
+        } catch (Throwable $error) {
+            error_log('CMS: could not restore ' . basename($path) . ': ' . $error->getMessage());
             $ok = false;
         }
     }
     return $ok;
 }
 
-/** Back up the current file for a key ("pages/foo/bar" or "posts/slug"). */
-function cms_backup($relKey, $path) {
-    if (!is_file($path)) { return; }
+/** Back up captured bytes before changing the source. */
+function cms_backup($relKey, $data) {
     $bdir = cms_cfg('backup_dir') . '/' . dirname($relKey);
-    if (!is_dir($bdir)) {
-        if (!mkdir($bdir, 0775, true)) { return; }
-    }
-    $name = basename($relKey) . '.' . PagecoreTimePolicy::now(cms_cfg('timezone', 'UTC'))->format('Ymd-His') . '.' . substr(bin2hex(random_bytes(2)), 0, 4) . '.md';
-    if (!copy($path, $bdir . '/' . $name)) { return; }
-    // prune to the newest N
+    $name = basename($relKey) . '.' . PagecoreTimePolicy::now(cms_cfg('timezone', 'UTC'))->format('Ymd-His') . '.' . bin2hex(random_bytes(8)) . '.md';
+    $backup = $bdir . '/' . $name;
+    return cms_atomic_write($backup, $data) ? $backup : false;
+}
+
+/** Prune only after commit, keeping the backup created by the operation. */
+function cms_prune_backups($relKey, $backup) {
     $keep = (int) cms_cfg('backup_keep', 20);
-    $files = glob($bdir . '/' . basename($relKey) . '.*.md');
+    $files = glob(dirname($backup) . '/' . basename($relKey) . '.*.md');
     if ($files && count($files) > $keep) {
         sort($files); // timestamped names sort chronologically
-        foreach (array_slice($files, 0, count($files) - $keep) as $old) {
+        $candidates = array_values(array_diff($files, array($backup)));
+        foreach (array_slice($candidates, 0, count($files) - $keep) as $old) {
             PagecoreOperationalBoundary::delete($old, 'backup.prune');
         }
     }
@@ -530,11 +535,10 @@ function cms_remove_empty_dirs($dir, $stop) {
     }
 }
 
-function cms_clear_draft($kind, $id) {
-    $path = cms_draft_path($kind, $id, true);
-    if (!$path) { return; }
-    PagecoreOperationalBoundary::delete($path, 'draft.clear');
+function cms_clear_draft($path) {
+    if (!PagecoreOperationalBoundary::delete($path, 'draft.clear')->ok) { return false; }
     cms_remove_empty_dirs(dirname($path), cms_cfg('content_dir') . '/.drafts');
+    return true;
 }
 
 function cms_revision_id($file) {
@@ -761,6 +765,7 @@ function cms_media_reference_impacts($url, $rel = '') {
     if ($rel !== '' && cms_cfg('uploads_url', '') !== '') {
         $needles[] = rtrim(cms_cfg('uploads_url'), '/') . '/' . str_replace('%2F', '/', rawurlencode(str_replace('\\', '/', $rel)));
     }
+    $needles = array_values(array_unique(array_merge($needles, array_map('cms_absolute_url', $needles))));
     $impacts = array();
     foreach (cms_cfg('static_media_references', array()) as $reference) {
         if (in_array($reference, $needles, true)) { $impacts[] = array('type' => 'static', 'source' => 'configuration'); }
@@ -972,17 +977,24 @@ function cms_absolute_url($url) {
     return $site . '/' . ltrim($url, '/');
 }
 
-/**
- * Build the full post list by scanning every Markdown file on disk.
- * This is the source of truth; it is expensive (one read per post) and is
- * only used when (re)building the cached index, never on a normal page load.
- */
-function cms_posts_from_disk() {
+/** Build the post list and fingerprint the same bytes used to build it. */
+function cms_scan_posts() {
     $list = array();
+    $files = array();
+    $postsDir = cms_cfg('content_dir') . '/posts';
+    $paths = is_dir($postsDir) ? glob($postsDir . '/*.md', GLOB_ERR) : array();
+    $complete = $paths !== false;
     $cats = cms_cfg('categories');
-    foreach (glob(cms_cfg('content_dir') . '/posts/*.md') as $file) {
+    foreach ($paths ?: array() as $file) {
+        if (!is_file($file)) { continue; }
+        $raw = @file_get_contents($file);
+        if ($raw === false) {
+            $complete = false;
+            continue;
+        }
+        $files[basename($file)] = hash('sha256', $raw);
         $slug = basename($file, '.md');
-        $parsed = cms_parse_front_matter_detailed(file_get_contents($file));
+        $parsed = cms_parse_front_matter_detailed($raw);
         if ($parsed['diagnostics']) {
             error_log('Pagecore skipped malformed post metadata for ' . basename($file));
             continue;
@@ -1011,81 +1023,96 @@ function cms_posts_from_disk() {
         $c = strcmp($b['date'], $a['date']);
         return $c !== 0 ? $c : strcmp($a['slug'], $b['slug']);
     });
-    return $list;
+    ksort($files, SORT_STRING);
+    return array('posts' => $list, 'files' => $complete ? $files : null);
 }
 
-/** Write the cached posts index; returns the list, or false on a write/encoding failure. */
-function cms_write_posts_index($list = null) {
-    if ($list === null) { $list = cms_posts_from_disk(); }
-    try { $json = PagecoreJsonPolicy::encodeSubstituting($list); }
-    catch (Throwable $error) { $json = false; }
-    if ($json !== false && cms_atomic_write(cms_posts_index_path(), $json)) {
-        $manifest = PagecoreContentCache::manifestJson(cms_cfg('content_dir') . '/posts');
-        if ($manifest !== false && cms_atomic_write(cms_posts_manifest_path(), $manifest . "\n")) { return $list; }
-        cms_audit_event('index.posts', 'failure', array('reason' => 'manifest_write_failed'));
-        error_log('CMS: posts manifest write_failed — index will be treated as stale');
-        return false;
+/** Publish a verified scan under the generated-indexes lock. */
+function cms_write_posts_snapshot_locked(array $scan) {
+    if ($scan['files'] === null || $scan['files'] !== PagecoreContentCache::manifest(cms_cfg('content_dir') . '/posts')) {
+        $reason = 'source_changed';
     } else {
-        $reason = $json === false ? 'json_encode' : 'write_failed';
-        cms_audit_event('index.posts', 'failure', array('reason' => $reason));
-        error_log('CMS: posts index ' . $reason . ' — index left unchanged');
+        $json = PagecoreJsonPolicy::encodeSubstituting($scan['posts']);
+        $manifest = PagecoreContentCache::manifestJson($scan['files'], $json);
+        if ($manifest === false) {
+            $reason = 'manifest_encode_failed';
+        } elseif (!cms_atomic_write(cms_posts_index_path(), $json)) {
+            $reason = 'write_failed';
+        } elseif (!cms_atomic_write(cms_posts_manifest_path(), $manifest . "\n")) {
+            $reason = 'manifest_write_failed';
+        } else {
+            return true;
+        }
     }
+    cms_audit_event('index.posts', 'failure', array('reason' => $reason));
+    error_log('CMS: could not publish the posts index: ' . $reason);
     return false;
 }
 
-/**
- * Is the cached index fresh? By default a stat-only manifest detects added,
- * removed, and externally edited Markdown without reading post bodies.
- */
-function cms_posts_index_fresh() {
+/** Rebuild the public posts cache with the same lock used by content writes. */
+function cms_rebuild_posts_cache() {
+    return cms_with_resource_lock('generated-indexes', function () {
+        $cached = cms_read_posts_cache();
+        if ($cached !== false) { return $cached; }
+        $scan = cms_scan_posts();
+        $snapshot = cms_file_snapshot(array(cms_posts_index_path(), cms_posts_manifest_path()));
+        if ($snapshot === null) { return $scan['posts']; }
+        try {
+            if (cms_write_posts_snapshot_locked($scan)) { return $scan['posts']; }
+        } catch (Throwable $error) {
+            error_log('CMS: posts index rebuild failed: ' . $error->getMessage());
+        }
+        if (!cms_restore_file_snapshot($snapshot)) {
+            cms_audit_event('index.posts', 'failure', array('reason' => 'rollback_failed'));
+            error_log('CMS: could not restore the posts index after a failed rebuild.');
+        }
+        return $scan['posts'];
+    });
+}
+
+/** Validate the same index bytes the listing will decode. */
+function cms_posts_index_fresh($raw = null) {
     $index = cms_posts_index_path();
-    if (!is_file($index)) { return false; }
+    $manifestPath = cms_posts_manifest_path();
+    if (!is_file($index) || !is_file($manifestPath)) { return false; }
+    $manifest = @file_get_contents($manifestPath);
+    if ($raw === null) { $raw = @file_get_contents($index); }
+    if ($manifest === false || $raw === false) { return false; }
+
     $postsDir = cms_cfg('content_dir') . '/posts';
-    if (cms_cfg('external_edit_validation', true)) {
-        $manifestPath = cms_posts_manifest_path();
-        if (!is_file($manifestPath)) { return false; }
-        $manifest = file_get_contents($manifestPath);
-        return $manifest !== false && PagecoreContentCache::manifestMatches($manifest, $postsDir);
-    }
-    if (is_dir($postsDir)) {
+    $checkSources = cms_cfg('external_edit_validation', true);
+    if (!$checkSources && is_dir($postsDir)) {
         $postsModified = PagecoreOperationalBoundary::modified($postsDir, 'index.posts.modified');
         $indexModified = PagecoreOperationalBoundary::modified($index, 'index.cache.modified');
         if (!$postsModified->ok || !$indexModified->ok || $postsModified->value > $indexModified->value) { return false; }
     }
-    return true;
+    return PagecoreContentCache::manifestMatches($manifest, $raw, $checkSources ? $postsDir : null);
 }
 
-/**
- * All posts (newest first), optionally filtered by category slug.
- *
- * Reads the cached posts-index.json (one file) on a normal request. When the
- * cache is missing or stale it self-heals by scanning disk once and rewriting
- * the index, so the very first hit after an import pays the cost and every
- * later hit is a single JSON decode.
- */
+function cms_read_posts_cache() {
+    $path = cms_posts_index_path();
+    if (!is_file($path)) { return false; }
+    $raw = @file_get_contents($path);
+    if ($raw === false || !cms_posts_index_fresh($raw)) { return false; }
+    $decoded = PagecoreJsonPolicy::decodeList($raw);
+    if (!$decoded->ok) { return false; }
+    foreach ($decoded->value as $post) {
+        if (!is_array($post) || ($post['status'] ?? '') !== 'publish') { return false; }
+    }
+    return $decoded->value;
+}
+
+/** All posts (newest first), optionally filtered by category slug. */
 function cms_posts($category = null) {
     static $cache = null;
     if ($cache === null) {
-        $cache = false;
-        if (cms_posts_index_fresh()) {
-            $raw = file_get_contents(cms_posts_index_path());
-            $decodedResult = PagecoreJsonPolicy::decodeList($raw);
-            if ($decodedResult->ok) {
-                $decoded = $decodedResult->value;
-                $valid = true;
-                foreach ($decoded as $cachedPost) {
-                    if (!is_array($cachedPost) || !isset($cachedPost['status']) || $cachedPost['status'] !== 'publish') {
-                        $valid = false;
-                        break;
-                    }
-                }
-                if ($valid) { $cache = $decoded; }
-            }
-        }
+        $cache = cms_read_posts_cache();
         if ($cache === false) {
-            $diskPosts = cms_posts_from_disk();
-            $writtenPosts = cms_write_posts_index($diskPosts);
-            $cache = is_array($writtenPosts) ? $writtenPosts : $diskPosts;
+            try { $cache = cms_rebuild_posts_cache(); }
+            catch (Throwable $error) {
+                error_log('CMS: could not rebuild the posts index: ' . $error->getMessage());
+                $cache = cms_scan_posts()['posts'];
+            }
         }
         // URLs are derived data. Recompute them from each slug so a stale index
         // cannot retain a broken post_url pattern after configuration is fixed.
@@ -1667,16 +1694,45 @@ function cms_release_post_slug_reservation($reservation) {
 /* ------------------------------------------------- generated index files */
 /** Paths produced from source Markdown by the index regeneration operation. */
 function cms_generated_artifact_paths() {
-    return array(cms_posts_index_path(), cms_cfg('generated_dir', cms_cfg('site_root')) . '/search-index.json', cms_cfg('generated_dir', cms_cfg('site_root')) . '/sitemap.xml');
+    $generatedDir = cms_cfg('generated_dir', cms_cfg('site_root'));
+    return array(
+        cms_posts_index_path(),
+        $generatedDir . '/search-index.json',
+        $generatedDir . '/sitemap.xml',
+        cms_posts_manifest_path(),
+    );
 }
 
 /** Regenerate all derived indexes as one observable, rollback-capable operation. */
 function cms_regenerate_indexes() {
-    $root = cms_cfg('site_root');
+    return cms_with_resource_lock('generated-indexes', function () {
+        $snapshot = cms_file_snapshot(cms_generated_artifact_paths());
+        if ($snapshot === null) { return array('ok' => false, 'error' => 'index_snapshot_failed'); }
+        try {
+            $result = cms_regenerate_indexes_locked();
+        } catch (Throwable $error) {
+            error_log('CMS: index regeneration failed: ' . $error->getMessage());
+            $result = array('ok' => false, 'error' => 'index_generation_failed');
+        }
+        if (empty($result['ok'])) {
+            $result['rollback'] = cms_restore_file_snapshot($snapshot);
+            cms_audit_event('index.regenerate', 'failure', array(
+                'reason' => $result['error'],
+                'artifact' => $result['artifact'] ?? '',
+                'rollback' => $result['rollback'] ? 'success' : 'failure',
+            ));
+        }
+        return $result;
+    });
+}
+
+/** Rebuild artifacts under the generated-indexes lock and a caller-owned snapshot. */
+function cms_regenerate_indexes_locked() {
     $site = rtrim(cms_cfg('site_url'), '/');
 
     // Scan disk once, then reuse the same list for every generated artifact.
-    $posts = cms_posts_from_disk();
+    $scan = cms_scan_posts();
+    $posts = $scan['posts'];
 
     $index = array();
     foreach (cms_cfg('search_pages', array()) as $url => $def) {
@@ -1717,25 +1773,16 @@ function cms_regenerate_indexes() {
         $xml .= '  <url><loc>' . htmlspecialchars($site . $u, ENT_QUOTES, 'UTF-8') . "</loc></url>\n";
     }
     $xml .= "</urlset>\n";
+    if (!cms_write_posts_snapshot_locked($scan)) {
+        return array('ok' => false, 'error' => 'index_write_failed', 'artifact' => 'posts-index.json');
+    }
     $paths = cms_generated_artifact_paths();
-    return cms_with_resource_lock('generated-indexes', function () use ($paths, $posts, $json, $xml) {
-        $snapshot = cms_file_snapshot($paths);
-        if ($snapshot === null) { return array('ok' => false, 'error' => 'index_snapshot_failed'); }
-        $postsWritten = cms_write_posts_index($posts);
-        $writes = array(
-            'posts-index.json' => is_array($postsWritten),
-            'search-index.json' => cms_atomic_write($paths[1], $json),
-            'sitemap.xml' => cms_atomic_write($paths[2], $xml),
-        );
-        foreach ($writes as $artifact => $ok) {
-            if ($ok) { continue; }
-            $restored = cms_restore_file_snapshot($snapshot);
-            cms_audit_event('index.regenerate', 'failure', array('reason' => 'write_failed', 'artifact' => $artifact, 'rollback' => $restored ? 'success' : 'failure'));
-            error_log('CMS: generated artifact write failed (' . $artifact . '); rollback ' . ($restored ? 'succeeded' : 'failed'));
-            return array('ok' => false, 'error' => 'index_write_failed', 'artifact' => $artifact, 'rollback' => $restored);
+    foreach (array($paths[1] => $json, $paths[2] => $xml) as $path => $data) {
+        if (!cms_atomic_write($path, $data)) {
+            return array('ok' => false, 'error' => 'index_write_failed', 'artifact' => basename($path));
         }
-        return array('ok' => true, 'artifacts' => $paths, 'posts' => count($posts));
-    });
+    }
+    return array('ok' => true, 'artifacts' => $paths, 'posts' => count($posts));
 }
 
 /* -------------------------------------------------------------- editor UI */
