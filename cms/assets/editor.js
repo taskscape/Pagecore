@@ -33,16 +33,6 @@
     function apiGetAction(action, key) {
         return CLIENT.get(action, { key: key });
     }
-    function insertAtCaret(ta, text) {
-        var s = ta.selectionStart, e = ta.selectionEnd, v = ta.value;
-        var pad = (s > 0 && v[s - 1] !== '\n') ? '\n\n' : '';
-        ta.value = v.slice(0, s) + pad + text + '\n' + v.slice(e);
-        var pos = s + pad.length + text.length + 1;
-        ta.selectionStart = ta.selectionEnd = pos;
-        ta.dispatchEvent(new Event('input'));
-        ta.focus();
-    }
-
     function syncSessionRecovery(resumed) {
         document.querySelectorAll('.cms-session-recovery').forEach(function (controls) {
             controls.hidden = !sessionExpired;
@@ -374,7 +364,7 @@
         if (activePanel !== panel) return;
         if (!force && (panel._hasUploads || panel._dirty)) {
             var message = panel._hasUploads
-                ? 'Close the editor and discard unsaved changes and pending or failed file insertions?'
+                ? 'Close the editor and discard unsaved changes and unfinished file insertions?'
                 : 'Discard unsaved changes?';
             if (!confirm(message)) return;
         }
@@ -475,6 +465,9 @@
         uploadFailures.appendChild(retryUploads);
         uploadFailures.appendChild(discardUploads);
         draftState.appendChild(uploadFailures);
+        var uploadPlacements = h('div', 'cms-upload-placements');
+        uploadPlacements.hidden = true;
+        draftState.appendChild(uploadPlacements);
         body.appendChild(draftState);
 
         /* post meta form */
@@ -576,8 +569,7 @@
                 var end = ta.selectionEnd;
                 var selected = ta.value.slice(start, end);
                 var replacement = def[2] + selected + def[3];
-                ta.setRangeText(replacement, start, end, 'end');
-                ta.dispatchEvent(new Event('input'));
+                replaceMarkdown(replacement, start, end, 'end');
                 ta.focus();
             });
             formatBar.appendChild(format);
@@ -656,7 +648,8 @@
             status.textContent = text || '';
         }
         function syncButtons() {
-            panel._hasUploads = pendingUploads > 0 || failedUploads.length > 0;
+            uploadPlacements.hidden = uploadPlacements.childElementCount === 0;
+            panel._hasUploads = pendingUploads > 0 || failedUploads.length > 0 || !uploadPlacements.hidden;
             var disabled = !canMutate();
             draftBtn.disabled = disabled;
             mediaBtn.disabled = disabled;
@@ -688,7 +681,8 @@
         window.cmsInsertMedia = function (source, markdown) {
             if (source !== mediaPicker || !canMutate() || !markdown) return false;
             mediaPicker = null;
-            insertAtCaret(ta, markdown);
+            insertAttachment(markdown, ta.selectionStart, ta.selectionEnd, 'end');
+            ta.focus();
             setStatus('Inserted file from media library.');
             return true;
         };
@@ -1018,14 +1012,60 @@
 
         /* preview (debounced server render) */
         var t = null;
-        ta.addEventListener('input', function () {
-            editorState.adjustInsertions(ta.value);
+        var pendingEdit = null;
+        ta.addEventListener('beforeinput', function (ev) {
+            if (ev.isComposing || !ev.inputType) return;
+            var edit = { start: ta.selectionStart, end: ta.selectionEnd, inputType: ev.inputType };
+            pendingEdit = edit;
+            // A cancelled beforeinput has no matching input event.
+            window.setTimeout(function () { if (pendingEdit === edit) pendingEdit = null; }, 0);
+        });
+        ta.addEventListener('input', function (ev) {
+            var edit = pendingEdit;
+            pendingEdit = null;
+            editorState.adjustInsertions(ta.value, edit && !ev.isComposing && ev.inputType === edit.inputType ? edit : null);
             markDirty();
             clearTimeout(t);
             t = setTimeout(renderPreview, 450);
         });
 
+        function replaceMarkdown(text, start, end, selectionMode) {
+            ta.setRangeText(text, start, end, selectionMode);
+            editorState.adjustInsertions(ta.value, { start: start, end: end });
+            ta.dispatchEvent(new Event('input'));
+        }
+
+        function insertAttachment(markdown, start, end, selectionMode) {
+            var pad = start > 0 && ta.value[start - 1] !== '\n' ? '\n\n' : '';
+            replaceMarkdown(pad + markdown + '\n', start, end, selectionMode);
+        }
+
         /* uploads: paste + drag/drop */
+        function offerUploadPlacement(file, uploaded) {
+            var row = h('div', 'cms-upload-placement');
+            var message = h('p', null, 'Choose where to insert ' + file.name + '.');
+            message.setAttribute('role', 'status');
+            var insert = h('button', 'cms-btn cms-btn-ghost', 'Insert at cursor');
+            var skip = h('button', 'cms-btn cms-btn-ghost', 'Skip insertion');
+            insert.type = skip.type = 'button';
+            insert.addEventListener('click', function () {
+                var offset = ta.selectionStart;
+                insertAttachment(uploaded.markdown, offset, offset, 'preserve');
+                row.remove();
+                syncButtons();
+                ta.focus();
+                setStatus('Uploaded: ' + uploaded.url);
+            });
+            skip.addEventListener('click', function () {
+                row.remove();
+                syncButtons();
+                ta.focus();
+                setStatus('File available in the media library: ' + file.name);
+            });
+            row.append(message, insert, skip);
+            uploadPlacements.appendChild(row);
+        }
+
         function uploadFile(upload) {
             var file = upload.file;
             pendingUploads += 1;
@@ -1039,14 +1079,15 @@
                 return api('upload', fd, true).then(function (res) {
                     if (!isOpen()) return;
                     var offset = upload.insertion.offset;
-                    var moved = offset === null;
-                    if (moved) offset = ta.value.length;
-                    var pad = offset > 0 && ta.value[offset - 1] !== '\n' ? '\n\n' : '';
                     editorState.releaseInsertion(upload.insertion);
+                    if (offset === null) {
+                        offerUploadPlacement(file, res);
+                        setStatus('Uploaded. Choose where to insert the file.');
+                        return;
+                    }
                     // This upload owns an insertion point, never the current selection.
-                    ta.setRangeText(pad + res.markdown + '\n', offset, offset, 'preserve');
-                    ta.dispatchEvent(new Event('input'));
-                    setStatus(moved ? 'Uploaded and appended: ' + res.url : 'Uploaded: ' + res.url);
+                    insertAttachment(res.markdown, offset, offset, 'preserve');
+                    setStatus('Uploaded: ' + res.url);
                 });
             }).catch(function (err) {
                 if (!isOpen()) return;

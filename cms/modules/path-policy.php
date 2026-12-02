@@ -17,8 +17,13 @@ final class PagecorePathPolicy {
     public static function resolveWithin($root, $relative, $mustExist = true) {
         $raw = (string) $relative;
         if ($raw === '' || strpos($raw, "\0") !== false || preg_match('~%2f|%5c~i', $raw)) { return null; }
-        $relative = str_replace('\\', '/', rawurldecode($raw));
-        if ($relative === '' || $relative[0] === '/' || preg_match('~^[A-Za-z]:~', $relative)) { return null; }
+        return self::resolveLiteralWithin($root, str_replace('\\', '/', rawurldecode($raw)), $mustExist);
+    }
+
+    /** Resolve a filesystem-relative path whose URL decoding is already complete. */
+    public static function resolveLiteralWithin($root, string $relative, $mustExist = true) {
+        if ($relative === '' || $relative[0] === '/' || str_contains($relative, "\0")
+            || str_contains($relative, '\\') || preg_match('~^[A-Za-z]:~', $relative)) { return null; }
         foreach (explode('/', $relative) as $part) {
             if ($part === '' || $part === '.' || $part === '..') { return null; }
         }

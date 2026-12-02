@@ -1,5 +1,5 @@
 INSERT INTO `wp_posts` (`ID`, `post_date`, `post_content`, `post_title`, `post_status`, `post_password`, `post_name`, `guid`, `menu_order`, `post_type`) VALUES
-(1,'2026-01-01','<img src="/wp-content/uploads/root.jpg" alt="Root attachment"> <img src="/wp-content/uploads/2026/photo%232.jpg" alt="Number sign"> [vc_single_image image="21"]','Public post','publish','','public-post','',0,'post'),
+(1,'2026-01-01','<img src="/wp-content/uploads/root.jpg" alt="Root attachment"> <img src="/wp-content/uploads/2026/photo%232.jpg" alt="Number sign"> <img src="/wp-content/uploads/2026/space%20name.jpg" alt="Space in filename"> [vc_single_image image="21"]','Public post','publish','','public-post','',0,'post'),
 (2,'2026-01-01','Protected post body <img src="/wp-content/uploads/private-only.jpg">','Protected post title','publish','fixture-post-password','protected-post','',0,'post'),
 (3,'2026-01-01','Protected page body','Protected page title','publish','fixture-page-password','protected-page','',0,'page'),
 (4,'2026-01-01','Public page body','Public page','publish',NULL,'public-page','',0,'page'),

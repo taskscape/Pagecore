@@ -56,7 +56,8 @@ endpoint in the fronting server rather than rewriting the content, so the
 files stay outside the document root:
 
 ```apache
-RewriteRule ^uploads/(.+)$ cms/media-file.php?path=$1 [L,QSA]
+# Escape the decoded backreference for its new position in the query string.
+RewriteRule ^uploads/(.+)$ cms/media-file.php?path=$1 [B,L]
 ```
 
 ## Diagnosing a blank 500

@@ -34,9 +34,86 @@ $lock = [System.Threading.Mutex]::new($false, "PagecoreInstall-$lockName")
 $locked = $false
 $keepWork = $false
 
+function Write-InstallMarker([string] $path, [string] $value) {
+    $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $bytes = $utf8NoBom.GetBytes($value)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+}
+
+function Test-InstallDirectory([string] $path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $item = Get-Item -LiteralPath $path -Force
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected an ordinary release directory at $path."
+    }
+    return $true
+}
+
+function Remove-InstallWork([string] $directory) {
+    if (-not (Test-InstallDirectory $directory)) { return }
+    $fullPath = (Resolve-Path -LiteralPath $directory).Path
+    $name = [System.IO.Path]::GetFileName($fullPath)
+    if ([System.IO.Path]::GetDirectoryName($fullPath) -ne $sitePath -or $name -cnotmatch '^\.pagecore-install-[0-9a-f]{32}$') {
+        throw "Refusing to clean up an unexpected release directory: $fullPath"
+    }
+    # Move the journal out of the recovery namespace in one operation before
+    # deleting it. A process exit during cleanup then leaves an inert tree.
+    $cleanup = Join-Path $sitePath ($name.Replace('.pagecore-install-', '.pagecore-install-cleanup-'))
+    [System.IO.Directory]::Move($fullPath, $cleanup)
+    Remove-Item -LiteralPath $cleanup -Recurse -Force
+}
+
+function Restore-InterruptedInstalls {
+    foreach ($candidate in Get-ChildItem -LiteralPath $sitePath -Directory -Force) {
+        if ($candidate.Name -cnotmatch '^\.pagecore-install-[0-9a-f]{32}$') { continue }
+        $previousWork = $candidate.FullName
+        if (-not (Test-InstallDirectory $previousWork)) { continue }
+        $previousCms = Join-Path $previousWork 'previous-cms'
+        $previousStage = Join-Path $previousWork 'payload/cms'
+        $activation = Join-Path $previousWork 'activation-pending'
+        $hasBackup = Test-InstallDirectory $previousCms
+        $phase = if ([System.IO.File]::Exists($activation)) { [System.IO.File]::ReadAllText($activation) } else { '' }
+        $hasLive = Test-InstallDirectory $targetCms
+        $manual = "An interrupted release install needs recovery in $previousWork. Check the live cms, the previous-cms backup, and the release metadata before retrying."
+
+        $committed = Join-Path $previousWork 'committed'
+        if ([System.IO.File]::Exists($committed) -and [System.IO.File]::ReadAllText($committed) -ceq 'committed') {
+            if (-not $hasLive) { throw $manual }
+            Remove-InstallWork $previousWork
+            continue
+        }
+        if ([System.IO.File]::Exists((Join-Path $previousWork 'metadata-pending')) -or
+            (Test-Path -LiteralPath (Join-Path $previousWork 'previous-version')) -or
+            (Test-Path -LiteralPath (Join-Path $previousWork 'previous-receipt.json'))) {
+            throw $manual
+        }
+        if ($phase -eq '' -and -not $hasBackup) { continue }
+        if ($phase -cnotin @('', 'upgrade', 'first-install')) { throw $manual }
+        $hasStage = Test-InstallDirectory $previousStage
+        if ($hasBackup) {
+            if ($hasLive) {
+                if ($phase -ne 'upgrade' -or $hasStage) { throw $manual }
+                [System.IO.Directory]::Move($targetCms, $previousStage)
+            }
+            [System.IO.Directory]::Move($previousCms, $targetCms)
+        } elseif ($phase -eq 'upgrade') {
+            if (-not $hasLive -or -not $hasStage) { throw $manual }
+        } elseif ($phase -eq 'first-install' -and $hasLive) {
+            if ($hasStage) { throw $manual }
+            [System.IO.Directory]::Move($targetCms, $previousStage)
+        }
+        Remove-InstallWork $previousWork
+        Write-Host "Recovered interrupted Pagecore install $($candidate.Name)."
+    }
+}
+
 try {
     try { $locked = $lock.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Another Pagecore release install is running for this site.' }
+    Restore-InterruptedInstalls
     New-Item -ItemType Directory -Path $work | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $work '.htaccess'), "Require all denied`n", $utf8NoBom)
     Expand-Archive -LiteralPath $archivePath -DestinationPath $payload
@@ -93,9 +170,13 @@ try {
     $engineInstalled = $false
 
     try {
-        if (Test-Path -LiteralPath $targetCms) { [System.IO.Directory]::Move($targetCms, $backupCms) }
+        $replacing = Test-InstallDirectory $targetCms
+        $activation = if ($replacing) { 'upgrade' } else { 'first-install' }
+        Write-InstallMarker (Join-Path $work 'activation-pending') $activation
+        if ($replacing) { [System.IO.Directory]::Move($targetCms, $backupCms) }
         [System.IO.Directory]::Move($stagedCms, $targetCms)
         $engineInstalled = $true
+        Write-InstallMarker (Join-Path $work 'metadata-pending') 'publishing'
         foreach ($seed in $seeds) {
             $directory = Split-Path -Parent $seed.Target
             if (-not [System.IO.Directory]::Exists($directory)) {
@@ -120,6 +201,7 @@ try {
                 throw "Could not publish release metadata $($file.Target). $($_.Exception.Message)"
             }
         }
+        Write-InstallMarker (Join-Path $work 'committed') 'committed'
     } catch {
         $failure = $_
         $rollbackErrors = @()
@@ -153,7 +235,7 @@ try {
     Write-Host "Installed Pagecore $($manifest.version) into $sitePath"
 } finally {
     try {
-        if (-not $keepWork -and (Test-Path -LiteralPath $work)) { Remove-Item -LiteralPath $work -Recurse -Force }
+        if (-not $keepWork) { Remove-InstallWork $work }
     } finally {
         if ($locked) { $lock.ReleaseMutex() }
         $lock.Dispose()

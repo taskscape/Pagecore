@@ -53,6 +53,7 @@ jobs:
           npm run test:e2e
           npm run test:migration
           npm run release:test
+          npm run release:test-feed
           npm audit --audit-level=high
 
       - name: Upload Playwright report

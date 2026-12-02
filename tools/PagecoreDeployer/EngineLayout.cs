@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace PagecoreDeployer;
@@ -20,12 +22,24 @@ namespace PagecoreDeployer;
 /// </summary>
 public static class EngineLayout
 {
-    // Present in every Pagecore engine folder and in no other folder of the
-    // repository, so their presence is what identifies one.
-    private static readonly string[] RequiredFiles =
-        { "engine.php", "api.php", "auth.php", "content.php", "login.php", "config-schema.php" };
-
-    private static readonly string[] RequiredDirs = { "assets", "lib", "modules" };
+    // Runtime files required for a checkout or installed copy that has no
+    // release manifest. Keep this in step with the PHP entry points and assets.
+    internal static IReadOnlyList<string> RequiredFiles { get; } = Array.AsReadOnly(new[]
+    {
+        ".htaccess", "engine.php", "runtime.php", "admin-view.php", "api-registry.php", "api.php",
+        "audit.php", "auth.php", "config-schema.php", "content.php", "login.php", "media-file.php",
+        "media.php", "request-guard.php", "statistics-read.php", "statistics.php", "transport.php",
+        "update-cli.php", "update-cron.php", "update-service.php", "update.php",
+        "assets/admin-client.js", "assets/admin.css", "assets/dialog.js", "assets/editor-state.js",
+        "assets/editor-view.js", "assets/editor.css", "assets/editor.js", "assets/statistics.js", "assets/tokens.css",
+        "lib/Parsedown.php", "lib/Parsedown.version.json",
+        "modules/content-cache.php", "modules/content-policy.php", "modules/front-matter.php", "modules/input.php",
+        "modules/json-policy.php", "modules/markdown.php", "modules/media-references.php", "modules/operational-boundary.php",
+        "modules/path-policy.php", "modules/routes.php", "modules/session-context.php", "modules/slug-policy.php",
+        "modules/statistics-integration.php", "modules/statistics.php", "modules/template-discovery.php", "modules/time-policy.php",
+        "modules/update-archive.php", "modules/update-files.php", "modules/update-installer.php", "modules/update-policy.php",
+        "modules/update-recovery.php", "modules/update-state.php", "modules/update-transport.php"
+    });
 
     // The only sub-folders of the engine that are uploaded, and the only kinds
     // of file taken from them or from the engine root.
@@ -85,7 +99,7 @@ public static class EngineLayout
             if (Directory.Exists(nested) && IsEngine(nested, out _))
                 return BuildPlan(nested, redirected: true);
 
-        throw new Exception(Explain(root));
+        throw new InvalidOperationException(Explain(root));
     }
 
     private static bool IsEngine(string dir, out List<string> missing)
@@ -93,8 +107,6 @@ public static class EngineLayout
         missing = new List<string>();
         foreach (string file in RequiredFiles)
             if (!File.Exists(Path.Combine(dir, file))) missing.Add(file);
-        foreach (string sub in RequiredDirs)
-            if (!Directory.Exists(Path.Combine(dir, sub))) missing.Add(sub + "/");
 
         // engine.php carries the version constant; a file of that name without
         // it is not the Pagecore engine.
@@ -179,13 +191,59 @@ public static class EngineLayout
             }
         }
 
-        // Recognition already proved these exist; this catches a plan that
-        // somehow dropped them before anything is sent.
-        foreach (string required in RequiredFiles)
-            if (!plan.Files.Any(f => f.Relative.Equals(required, StringComparison.OrdinalIgnoreCase)))
-                throw new Exception($"Refusing to upload: {required} is not in the file list for {root}.");
-
+        VerifyFiles(plan, plan.Files);
         return plan;
+    }
+
+    /// <summary>Verify every planned byte before creating remote deployment state.</summary>
+    internal static Dictionary<string, byte[]> VerifyFiles(Plan plan, IReadOnlyList<(string Absolute, string Relative)> files)
+    {
+        var paths = files.ToDictionary(file => file.Relative, file => file.Absolute, StringComparer.Ordinal);
+        foreach (string required in RequiredFiles)
+            if (!paths.ContainsKey(required)) throw new InvalidOperationException($"The local engine is missing {required}.");
+
+        Dictionary<string, string>? release = ReadReleaseManifest(plan);
+        if (release is not null)
+        {
+            foreach (string required in release.Keys)
+                if (!paths.ContainsKey(required)) throw new InvalidOperationException($"The local engine is missing {required} from its release manifest.");
+        }
+
+        var fingerprints = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var (relative, absolute) in paths)
+        {
+            if (!File.Exists(absolute)) throw new InvalidOperationException($"The local engine is missing {relative}.");
+            using var stream = File.OpenRead(absolute);
+            byte[] fingerprint = SHA256.HashData(stream);
+            if (release is not null && (!release.TryGetValue(relative, out string? expected)
+                || !string.Equals(Convert.ToHexString(fingerprint), expected, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"The local engine file {relative} does not match its release manifest.");
+            fingerprints.Add(relative, fingerprint);
+        }
+        return fingerprints;
+    }
+
+    private static Dictionary<string, string>? ReadReleaseManifest(Plan plan)
+    {
+        string? parent = Path.GetDirectoryName(plan.Root);
+        if (parent is null || !File.Exists(Path.Combine(parent, "VERSION"))) return null;
+        string manifest = Path.Combine(parent, "manifest.json");
+        if (!File.Exists(manifest)) return null;
+
+        using var document = JsonDocument.Parse(File.ReadAllText(manifest));
+        JsonElement release = document.RootElement;
+        if (release.GetProperty("schema").GetInt32() != 1 || release.GetProperty("version").GetString() != plan.Version)
+            throw new InvalidOperationException("The local release manifest does not describe this engine version.");
+
+        var files = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (JsonElement entry in release.GetProperty("files").EnumerateArray())
+        {
+            string path = entry.GetProperty("path").GetString() ?? "";
+            if (!path.StartsWith("cms/", StringComparison.Ordinal)) continue;
+            string checksum = entry.GetProperty("sha256").GetString() ?? "";
+            if (!files.TryAdd(path[4..], checksum)) throw new InvalidOperationException($"The release manifest repeats {path}.");
+        }
+        return files;
     }
 
     private static bool IsUploadableFile(string name)

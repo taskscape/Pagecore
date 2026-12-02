@@ -148,11 +148,12 @@ function cms_editor_payload($kind, $path, $key = null, $isDraft = false) {
 }
 
 /** Reject a stale or absent optimistic-concurrency token before mutating a file. */
-function cms_require_revision($path, $field = 'revision') {
-    $expected = isset($_POST[$field]) && !is_array($_POST[$field]) ? (string) $_POST[$field] : '';
+function cms_require_revision($path, $field = 'revision', $default = '') {
+    $expected = $_POST[$field] ?? $default;
+    if ($path !== null) { clearstatcache(true, $path); }
     $current = cms_content_revision($path);
     if ($current === null) { cms_fail('Could not read the current content revision.', 500); }
-    if ($expected === '' || !hash_equals($current, $expected)) {
+    if (!is_string($expected) || !hash_equals($current, $expected)) {
         cms_fail('This content changed after you opened it. Reload and try again.', 409);
     }
     return $current;
@@ -173,11 +174,11 @@ function cms_mutate_locked($resource, callable $callback) {
 }
 
 /** A request may only clear a draft that it explicitly identified. */
-function cms_expected_draft_path($kind, $id, $publishedRevision = null) {
-    if (!isset($_POST['draft_revision'])) { return null; }
+function cms_expected_draft_path($kind, $id, $publishedRevision = null, bool $checkMissing = false) {
+    if (!$checkMissing && !isset($_POST['draft_revision'])) { return null; }
     $path = cms_draft_path($kind, $id, false);
     if (!$path) { cms_fail('Invalid draft identifier.'); }
-    $draftRevision = cms_require_revision($path, 'draft_revision');
+    $draftRevision = cms_require_revision($path, 'draft_revision', $checkMissing ? 'missing' : '');
     if ($publishedRevision !== null && $draftRevision !== 'missing') {
         $raw = @file_get_contents($path);
         if ($raw === false) { cms_fail('Could not read the draft.', 500); }
@@ -190,10 +191,12 @@ function cms_expected_draft_path($kind, $id, $publishedRevision = null) {
 }
 
 /** Called under the same lock as deletion so a checked asset survives the write. */
-function cms_require_new_media(string $before, string $after): void {
+function cms_require_new_media(string $before, string $after, ?string $relativeKey): void {
     if ($before === $after) { return; }
-    $added = array_diff_key(cms_managed_media_paths(PagecoreMediaReferences::urls($after)),
-        cms_managed_media_paths(PagecoreMediaReferences::urls($before)));
+    $added = array_diff_key(
+        cms_managed_media_paths(PagecoreMediaReferences::urls($after), cms_media_document_urls($relativeKey, $after)),
+        cms_managed_media_paths(PagecoreMediaReferences::urls($before), cms_media_document_urls($relativeKey, $before))
+    );
     foreach ($added as $rel) {
         $path = cms_media_path($rel);
         if ($path === null || !is_file($path)) {
@@ -203,8 +206,8 @@ function cms_require_new_media(string $before, string $after): void {
 }
 
 /** Hold the shared index lock across source and artifact changes, including rollback. */
-function cms_run_indexed_mutation($path, string|callable $change, $backupKey = null, $draftPath = null) {
-    cms_with_resource_lock('generated-indexes', function () use ($path, $change, $backupKey, $draftPath) {
+function cms_run_indexed_mutation($path, string|callable $change, $backupKey = null, $draftPath = null, bool $backupDraft = false) {
+    cms_with_resource_lock('generated-indexes', function () use ($path, $change, $backupKey, $draftPath, $backupDraft) {
         clearstatcache(true);
         $paths = array_merge(array($path), cms_generated_artifact_paths());
         if ($draftPath !== null) { $paths[] = $draftPath; }
@@ -214,13 +217,17 @@ function cms_run_indexed_mutation($path, string|callable $change, $backupKey = n
             $snapshot = null;
         }
         if ($snapshot === null) { throw new CmsIndexedMutationException('Could not prepare the content operation.'); }
-        if (is_string($change)) { cms_require_new_media($snapshot[$path]['data'] ?? '', $change); }
+        if (is_string($change)) { cms_require_new_media($snapshot[$path]['data'] ?? '', $change, $backupKey); }
 
-        $backup = null;
+        $backupSources = $backupKey === null ? array() : array($backupKey => $path);
+        if ($backupDraft && $backupKey !== null && $draftPath !== null) { $backupSources['.drafts/' . $backupKey] = $draftPath; }
+        $backups = array();
         try {
-            if ($backupKey !== null && $snapshot[$path]['exists']) {
-                $backup = cms_backup($backupKey, $snapshot[$path]['data']);
+            foreach ($backupSources as $key => $source) {
+                if (!$snapshot[$source]['exists']) { continue; }
+                $backup = cms_backup($key, $snapshot[$source]['data']);
                 if ($backup === false) { throw new RuntimeException('Could not back up the source.'); }
+                $backups[$key] = $backup;
             }
             $written = is_string($change) ? cms_atomic_write($path, $change) : $change();
             if (!$written) { throw new RuntimeException('Could not write the source.'); }
@@ -233,8 +240,10 @@ function cms_run_indexed_mutation($path, string|callable $change, $backupKey = n
             }
         } catch (Throwable $error) {
             $restored = cms_restore_file_snapshot($snapshot);
-            if ($restored && $backup) {
-                $restored = PagecoreOperationalBoundary::delete($backup, 'backup.rollback')->ok;
+            if ($restored) {
+                foreach ($backups as $backup) {
+                    $restored = PagecoreOperationalBoundary::delete($backup, 'backup.rollback')->ok && $restored;
+                }
             }
             error_log('CMS: indexed content mutation failed: ' . $error->getMessage() . '; rollback ' . ($restored ? 'succeeded' : 'failed'));
             cms_audit_event('content.mutation', 'failure', array('rollback' => $restored ? 'success' : 'failure'));
@@ -242,8 +251,8 @@ function cms_run_indexed_mutation($path, string|callable $change, $backupKey = n
                 ? 'The content operation could not be completed. No changes were published.'
                 : 'The content operation failed and could not be fully rolled back. Contact the site administrator.');
         }
-        if ($backup) {
-            try { cms_prune_backups($backupKey, $backup); }
+        foreach ($backups as $key => $backup) {
+            try { cms_prune_backups($key, $backup); }
             catch (Throwable $error) { error_log('CMS: could not prune old backups: ' . $error->getMessage()); }
         }
     });
@@ -318,9 +327,11 @@ function cms_page_meta_from_request(array $meta, $key, $strict) {
     }
     if ($title !== '') { $meta['title'] = $title; }
     if ($image !== '') { $meta['image'] = $image; } else { unset($meta['image']); }
-    // Keep the configured route until an editor actually changes the title.
-    if ($title !== '' && ($title !== $current['title'] || !empty($meta['url']))) {
+    // Keep the current public alias through ordinary body and metadata edits.
+    if ($title !== '' && $title !== $current['title']) {
         $meta['url'] = cms_page_url_for_title($key, $title);
+    } elseif (!empty($current['url'])) {
+        $meta['url'] = $current['url'];
     } else {
         unset($meta['url']);
     }
@@ -570,9 +581,9 @@ $actionHandlers = array(
         } else {
             $data = $md;
         }
-        cms_with_resource_lock('generated-indexes', function () use ($draftPath, $previous, $data, $baseRevision) {
+        cms_with_resource_lock('generated-indexes', function () use ($kind, $id, $draftPath, $previous, $data, $baseRevision) {
             clearstatcache(true);
-            cms_require_new_media($previous, $data);
+            cms_require_new_media($previous, $data, cms_target_rel_key($kind, $id));
             if (!cms_atomic_write($draftPath, cms_draft_bytes($data, $baseRevision))) { cms_fail('Could not save draft.', 500); }
         });
         return cms_draft_payload($kind, $id, $key, $publishedRevision);
@@ -707,9 +718,10 @@ $actionHandlers = array(
     if (!$path) { cms_fail('Post not found.', 404); }
     cms_mutate_locked('posts/' . $slug, function () use ($path, $slug) {
         cms_require_revision($path);
+        $draftPath = cms_expected_draft_path('post', $slug, checkMissing: true);
         cms_run_indexed_mutation($path, function () use ($path) {
             return PagecoreOperationalBoundary::delete($path, 'post.delete', false)->ok;
-        }, 'posts/' . $slug, cms_draft_path('post', $slug, false));
+        }, 'posts/' . $slug, $draftPath, true);
     });
     cms_audit_event('content.delete', 'success', array('kind' => 'post'));
     cms_json(array('ok' => true, 'slug' => $slug));
@@ -724,10 +736,11 @@ $actionHandlers = array(
     if (!$path) { cms_fail('Page Markdown not found.', 404); }
     cms_mutate_locked('pages/' . $key, function () use ($path, $key) {
         cms_require_revision($path);
-        cms_with_resource_lock('page-routes', function () use ($path, $key) {
+        $draftPath = cms_expected_draft_path('region', $key, checkMissing: true);
+        cms_with_resource_lock('page-routes', function () use ($path, $key, $draftPath) {
             cms_run_indexed_mutation($path, function () use ($path) {
                 return PagecoreOperationalBoundary::delete($path, 'page.delete', false)->ok;
-            }, 'pages/' . $key, cms_draft_path('region', $key, false));
+            }, 'pages/' . $key, $draftPath, true);
         });
     });
     cms_audit_event('content.delete', 'success', array('kind' => 'page'));
@@ -743,7 +756,8 @@ $actionHandlers = array(
         cms_require_revision($navPath);
         $error = null;
         if (!cms_write_nav_json($raw, $error)) { cms_fail($error ? $error : 'Could not save navigation.'); }
-        return array('ok' => true, 'nav' => cms_nav_items(), 'json' => cms_nav_json(), 'revision' => cms_content_revision($navPath));
+        $snapshot = cms_nav_editor_snapshot();
+        return array('ok' => true, 'nav' => $snapshot['items'], 'json' => $snapshot['json'], 'revision' => $snapshot['revision']);
     });
     cms_json($result);
 
@@ -771,7 +785,7 @@ $actionHandlers = array(
             clearstatcache(true);
             $data = str_replace("\r\n", "\n", $markdown);
             if ($page) { $data = cms_page_bytes_with_available_route($key, $data); }
-            cms_run_indexed_mutation($path, $data);
+            cms_run_indexed_mutation($path, $data, 'pages/' . $key);
         };
         if ($page) { cms_with_resource_lock('page-routes', $create); }
         else { $create(); }
@@ -957,6 +971,9 @@ $actionHandlers = array(
 
     },
     'update-apply' => function () {
+    if (!cms_cfg('update_apply', false)) {
+        cms_fail('Updating is disabled for this instance.', 409);
+    }
     require_once __DIR__ . '/update-service.php';
     $result = cms_update_run(false);
     if ($result['status'] === 'throttled') {

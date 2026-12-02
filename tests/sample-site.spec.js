@@ -31,7 +31,6 @@ async function login(page, next = '/sample-site/') {
 async function openEditor(page, key) {
   const region = page.locator(`[data-cms-key="${key}"]`);
   await expect(region).toBeVisible();
-  await region.hover();
   await region.locator('.cms-edit-btn').click();
   const panel = page.locator('.cms-panel');
   await expect(panel).toBeVisible();
@@ -161,11 +160,20 @@ test('statistics counts engaged public readers and keeps the report private', as
     expect((await context.cookies(new URL(collector, baseURL).href)).find(cookie => cookie.name === readerCookie.name)?.value).toBe(readerCookie.value);
 
     await visitor.goto('/sample-site/post/launch-notes/');
-    await visitor.locator('article .prose').evaluate(element => { element.style.minHeight = '2400px'; });
+    const articleBody = visitor.locator('article .prose');
+    await articleBody.evaluate(element => { element.style.minHeight = '2400px'; });
     await visitor.waitForTimeout(15_500);
     expect(fs.existsSync(postFile)).toBe(false);
-    const postRead = visitor.waitForResponse(response => response.url().endsWith(collector));
-    await visitor.mouse.wheel(0, 1300);
+    const postRead = visitor.waitForResponse(response => response.url().endsWith(collector), { timeout: 20_000 });
+    await articleBody.evaluate(element => {
+      const bounds = element.getBoundingClientRect();
+      const midpoint = window.scrollY + bounds.top + bounds.height / 2;
+      window.scrollTo({ top: midpoint - document.documentElement.clientHeight / 4, behavior: 'instant' });
+    });
+    await expect.poll(() => articleBody.evaluate(element => {
+      const bounds = element.getBoundingClientRect();
+      return bounds.top + bounds.height / 2 <= document.documentElement.clientHeight / 2;
+    })).toBe(true);
     expect((await postRead).status()).toBe(204);
     const postEntry = JSON.parse(fs.readFileSync(postFile, 'utf8').trim());
     const contactEntry = JSON.parse(fs.readFileSync(contactFile, 'utf8').trim());
@@ -695,17 +703,17 @@ test('published Markdown escapes executable HTML and unsafe links by default', a
 test('editor can see the installed Pagecore version', async ({ page }) => {
   await login(page);
 
-  await expect(page.locator('.cms-toolbar')).toContainText('Pagecore 2.58.0');
+  await expect(page.locator('.cms-toolbar')).toContainText('Pagecore 2.59.0');
   // A source checkout carries no build stamp, so the asset token stays the
   // bare version; a release stamps it with the commit as well.
-  await expect(page.locator('link[href="/cms/assets/editor.css?v=2.58.0"]')).toHaveCount(1);
+  await expect(page.locator('link[href="/cms/assets/editor.css?v=2.59.0"]')).toHaveCount(1);
 
   const version = await page.request.get('/cms/api.php?action=version');
   expect(version.ok()).toBeTruthy();
-  expect((await version.json()).version).toBe('2.58.0');
+  expect((await version.json()).version).toBe('2.59.0');
 
   await page.goto('/cms/content.php');
-  await expect(page.getByText('Pagecore 2.58.0')).toBeVisible();
+  await expect(page.getByText('Pagecore 2.59.0')).toBeVisible();
 });
 
 test('update page reports the build and never offers to write without opt-in', async ({ page }) => {
@@ -713,7 +721,7 @@ test('update page reports the build and never offers to write without opt-in', a
 
   await page.goto('/cms/update.php');
   await expect(page.getByRole('heading', { name: 'Updates', exact: true })).toBeVisible();
-  await expect(page.getByText('2.58.0').first()).toBeVisible();
+  await expect(page.getByText('2.59.0').first()).toBeVisible();
 
   // update_apply defaults to false, so no write path is offered anywhere.
   await expect(page.locator('#apply-update')).toHaveCount(0);
@@ -727,13 +735,32 @@ test('update page reports the build and never offers to write without opt-in', a
   const body = await status.json();
   expect(body.ok).toBe(true);
   expect(body.can_apply).toBe(false);
-  expect(body.installed).toContain('2.58.0');
+  expect(body.installed).toContain('2.59.0');
 
-  // Applying is refused while update_apply is off, whatever the caller asks for.
+  // A fresh cache makes the published build eligible without a live feed request.
+  const stateDir = path.join(workingContent, '.state');
+  const now = Math.floor(Date.now() / 1000);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'update-status.json'), JSON.stringify({
+    schema: 1,
+    checked_at: now,
+    last_attempt_at: now,
+    decision: 'available',
+    latest: {
+      channel: 'main',
+      version: body.installed,
+      commit: 'a'.repeat(40),
+      commit_time: now,
+      min_php: '8.3.0',
+    },
+  }));
+
   const apply = await page.request.post('/cms/api.php?action=update-apply', {
     headers: { 'X-CMS-Token': await page.evaluate(() => window.PAGECORE_UPDATE.token) },
   });
-  expect(apply.ok()).toBeFalsy();
+  expect(apply.status()).toBe(409);
+  expect(await apply.json()).toMatchObject({ ok: false, error: 'Updating is disabled for this instance.' });
+  expect(fs.existsSync(path.join(stateDir, 'update-check.lock'))).toBe(false);
 });
 
 test('the keyed update endpoint stays invisible without a configured key', async ({ page }) => {
@@ -1634,6 +1661,45 @@ test('content inventory lists pages, regions, posts, categories, creates missing
   expect(await deletedPostIndex.text()).not.toContain('Inventory post');
 });
 
+test('inventory deletion requires the current post and page draft revisions', async ({ page }) => {
+  await login(page);
+  const cases = [
+    { key: 'post:launch-notes', row: '[data-content-post="launch-notes"]' },
+    { key: 'home/hero', row: '[data-content-page="home/hero"]', isPage: true }
+  ];
+  for (const target of cases) {
+    const showInventory = async () => {
+      await page.goto('/cms/content.php');
+      if (target.isPage) {
+        await page.locator('[data-section]').filter({ has: page.locator('#pages-title') }).getByRole('button', { name: 'Expand' }).click();
+      }
+    };
+    await showInventory();
+    const row = page.locator(target.row);
+    const remove = row.getByRole('button', { name: 'Delete' });
+    await expect(remove).toHaveAttribute('data-draft-revision', 'missing');
+    const headers = { 'X-CMS-Token': await page.evaluate(() => window.PAGECORE_CONTENT.token) };
+    const created = await page.request.post('/cms/api.php?action=save-draft', {
+      headers,
+      form: { key: target.key, revision: 'missing', base_revision: await remove.getAttribute('data-revision'), markdown: 'Newer draft bytes' }
+    });
+    expect(created.ok()).toBe(true);
+    const { draft } = await created.json();
+
+    page.once('dialog', dialog => dialog.accept());
+    await remove.click();
+    await expect(row.locator('.status')).toContainText('This content changed');
+    const current = await page.request.get(`/cms/api.php?action=get&key=${encodeURIComponent(target.key)}`);
+    expect((await current.json()).draft).toMatchObject({ revision: draft.revision, markdown: 'Newer draft bytes' });
+
+    await showInventory();
+    await expect(remove).toHaveAttribute('data-draft-revision', draft.revision);
+    page.once('dialog', dialog => dialog.accept());
+    await remove.click();
+    await expect(remove).toHaveCount(0);
+  }
+});
+
 test('content inventory paginates 100 posts and filters by title, slug, and category', async ({ page }) => {
   const postsDir = path.join(workingContent, 'posts');
   fs.mkdirSync(postsDir, { recursive: true });
@@ -1715,6 +1781,36 @@ test('optimistic revisions reject stale writes and region creation is exclusive'
   expect(creations.map(response => response.status()).sort()).toEqual([200, 409]);
   expect(['Exclusive A', 'Exclusive B']).toContain(fs.readFileSync(regionPath, 'utf8'));
   fs.rmSync(regionPath, { force: true });
+});
+
+test('inline Edit stays reachable with a pointer and keyboard inside a scroll container', async ({ page }) => {
+  await login(page);
+  const region = page.locator('[data-cms-key="home/features"]');
+  await region.evaluate(element => {
+    const container = document.createElement('div');
+    container.id = 'edit-scroll-container';
+    container.tabIndex = 0;
+    container.style.height = '100px';
+    container.style.overflow = 'auto';
+    element.before(container);
+    container.append(element);
+  });
+  const container = page.locator('#edit-scroll-container');
+  const edit = region.getByRole('button', { name: 'Edit', exact: true });
+  await page.mouse.move(0, 0);
+  await container.focus();
+  await page.keyboard.press('Tab');
+  await expect(edit).toBeFocused();
+  expect(await container.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Edit content' });
+  await expect(dialog.locator('.cms-textarea')).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await expect(edit).toBeFocused();
+
+  await container.evaluate(element => { element.scrollTop = 0; });
+  await edit.click();
+  await expect(dialog.locator('.cms-textarea')).toBeEnabled();
 });
 
 test('dialogs trap keyboard focus, make the background inert, and restore their opener', async ({ page }) => {
@@ -1931,6 +2027,54 @@ test('a delayed pasted file follows its insertion point and leaves newer text an
   }
   await expect(textarea).toHaveValue(/^New prefix\. Keep this sentence\.\nInsert here:\n.*delayed-insertion/);
   expect(await textarea.evaluate(element => element.value.substring(element.selectionStart, element.selectionEnd))).toBe('New prefix.');
+});
+
+test('a pending attachment follows typing, replacement, and paste in repeated text', async ({ page }) => {
+  await login(page);
+  const panel = await openEditor(page, 'home/features');
+  const textarea = panel.locator('.cms-textarea');
+  await textarea.fill('aaaa');
+  await textarea.evaluate(element => element.setSelectionRange(2, 2));
+  const upload = await holdApiResponse(page, 'upload');
+  try {
+    await insertPng(textarea, 'repeated-anchor.png');
+    await upload.request;
+    await textarea.press('Home');
+    await textarea.pressSequentially('a');
+    await textarea.evaluate(element => element.setSelectionRange(0, 1));
+    await page.keyboard.insertText('aa');
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.evaluate(() => navigator.clipboard.writeText('aa'));
+    await textarea.evaluate(element => element.setSelectionRange(0, 1));
+    await textarea.press('Control+v');
+    await expect(textarea).toHaveValue('aaaaaaa');
+  } finally {
+    upload.release();
+  }
+  await expect(textarea).toHaveValue(/^aaaaa\n\n[^\n]*repeated-anchor[^\n]*\naa$/);
+});
+
+test('an uploaded attachment waits for explicit placement if its source was replaced', async ({ page }) => {
+  await login(page);
+  const panel = await openEditor(page, 'home/features');
+  const textarea = panel.locator('.cms-textarea');
+  await textarea.fill('Delete this context');
+  await textarea.evaluate(element => element.setSelectionRange(6, 6));
+  const upload = await holdApiResponse(page, 'upload');
+  try {
+    await insertPng(textarea, 'explicit-placement.png');
+    await upload.request;
+    await textarea.fill('Keep this text.');
+  } finally {
+    upload.release();
+  }
+  await expect(panel.getByText('Choose where to insert explicit-placement.png.')).toBeVisible();
+  await expect(textarea).toHaveValue('Keep this text.');
+  await expect(panel.getByRole('button', { name: 'Publish', exact: true })).toBeDisabled();
+  await textarea.press('Home');
+  await panel.getByRole('button', { name: 'Insert at cursor' }).click();
+  await expect(textarea).toHaveValue(/^[^\n]*explicit-placement[^\n]*\nKeep this text\.$/);
+  await expect(panel.getByRole('button', { name: 'Publish', exact: true })).toBeEnabled();
 });
 
 test('a dropped file inserts where it lands and preserves the previous selection', async ({ page }) => {

@@ -147,6 +147,36 @@ function import_directory_empty($path) {
     if ($items === false) { throw new RuntimeException('cannot inspect target: ' . $path); }
     return count(array_diff($items, array('.', '..'))) === 0;
 }
+
+/** Resolve aliases even when the last components have yet to be created. */
+function canonical_import_target(string $path): string {
+    $windows = DIRECTORY_SEPARATOR === '\\';
+    $pattern = $windows ? '~^((?:[A-Za-z]:|//[^/]+/[^/]+)?/)(.*)$~D' : '~^(/)(.*)$~D';
+    if (!preg_match($pattern, $path . '/', $parts)) {
+        throw new RuntimeException('invalid absolute output directory: ' . $path);
+    }
+    $current = $parts[1];
+    foreach (explode('/', $parts[2]) as $segment) {
+        if ($segment === '' || $segment === '.') { continue; }
+        if ($segment === '..') {
+            if ($current !== $parts[1]) { $current = str_replace('\\', '/', dirname($current)); }
+            continue;
+        }
+        if ($windows && rtrim($segment, ' .') !== $segment) {
+            throw new RuntimeException('output directory cannot contain a name ending in a dot or space: ' . $path);
+        }
+        $candidate = rtrim($current, '/') . '/' . $segment;
+        $resolved = realpath($candidate);
+        if ($resolved === false && is_link($candidate)) { throw new RuntimeException('output directory contains a broken link: ' . $candidate); }
+        if ($resolved !== false && !is_dir($resolved)) { throw new RuntimeException('output path is not a directory: ' . $candidate); }
+        $current = $resolved === false ? $candidate : str_replace('\\', '/', $resolved);
+    }
+    $target = PagecorePathPolicy::normalize($current);
+    if ($target === PagecorePathPolicy::normalize($parts[1]) || $target === PagecorePathPolicy::normalize(dirname($current))) {
+        throw new RuntimeException('a filesystem root cannot be an import target: ' . $path);
+    }
+    return $current;
+}
 function remove_import_tree($path) {
     if (!file_exists($path)) { return; }
     if (is_link($path) || is_file($path)) { if (!unlink($path)) { throw new RuntimeException('cleanup failed: ' . $path); } return; }
@@ -211,11 +241,27 @@ function promote_import_roots(array $pairs, $force, $token) {
             $promoted[$target] = $stage;
         }
     } catch (Throwable $error) {
-        foreach (array_reverse($promoted, true) as $target => $stage) { if (file_exists($target)) { rename_import_path($target, $stage); } }
-        foreach ($backups as $target => $backup) { if (file_exists($backup)) { rename_import_path($backup, $target); } }
+        $rollbackErrors = array();
+        foreach (array_reverse($promoted, true) as $target => $stage) {
+            if (!rename_import_path($target, $stage)) { $rollbackErrors[] = 'could not undo promotion of ' . $target; }
+        }
+        foreach (array_reverse($backups, true) as $target => $backup) {
+            if (!rename_import_path($backup, $target)) { $rollbackErrors[] = 'could not restore ' . $target . ' from ' . $backup; }
+        }
+        if ($rollbackErrors) { throw new RuntimeException($error->getMessage() . '; rollback incomplete: ' . implode('; ', $rollbackErrors), 0, $error); }
         throw $error;
     }
     foreach ($backups as $backup) { remove_import_tree($backup); }
+}
+
+if ($opt['self-test-html'] !== '1') {
+    $OUT_CONTENT = canonical_import_target($OUT_CONTENT);
+    if ($OUT_UPLOADS !== '') {
+        $OUT_UPLOADS = canonical_import_target($OUT_UPLOADS);
+        if (PagecorePathPolicy::isWithin($OUT_CONTENT, $OUT_UPLOADS) || PagecorePathPolicy::isWithin($OUT_UPLOADS, $OUT_CONTENT)) {
+            throw new RuntimeException('content and upload output directories must be distinct and cannot contain one another');
+        }
+    }
 }
 
 /** Confirm a resolved filesystem path remains inside its configured root. */

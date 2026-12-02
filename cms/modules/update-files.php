@@ -22,23 +22,26 @@ final class PagecoreUpdateFiles {
         return implode('/', $segments);
     }
 
-    /** Every regular file below $root, as paths relative to $root, sorted. */
-    public static function listTree($root, $prefix = '') {
+    /** Sorted regular-file paths, or null if the tree could not be enumerated completely. */
+    public static function listTree($root, $prefix = ''): ?array {
         $found = array();
         $base = rtrim((string) $root, '/\\');
         $directory = $prefix === '' ? $base : $base . '/' . $prefix;
         $items = PagecoreOperationalBoundary::directoryItems($directory, 'update.scan');
-        if (!$items->ok) { return $found; }
+        if (!$items->ok) { return null; }
         foreach ((array) $items->value as $item) {
             if ($item === '.' || $item === '..') { continue; }
             $relative = $prefix === '' ? $item : $prefix . '/' . $item;
             $absolute = $base . '/' . $relative;
-            if (is_link($absolute)) { continue; }
+            if (is_link($absolute)) { return null; }
             if (is_dir($absolute)) {
-                $found = array_merge($found, self::listTree($base, $relative));
+                $nested = self::listTree($base, $relative);
+                if ($nested === null) { return null; }
+                $found = array_merge($found, $nested);
                 continue;
             }
-            if (is_file($absolute)) { $found[] = $relative; }
+            if (!is_file($absolute)) { return null; }
+            $found[] = $relative;
         }
         sort($found);
         return $found;
@@ -46,14 +49,21 @@ final class PagecoreUpdateFiles {
 
     public static function copyTree($source, $target) {
         if (!is_dir($source)) { return false; }
+        $files = self::listTree($source);
+        if ($files === null) { return false; }
         if (!is_dir($target) && !@mkdir($target, 0775, true) && !is_dir($target)) { return false; }
-        foreach (self::listTree($source) as $relative) {
+        foreach ($files as $relative) {
             $destination = $target . '/' . $relative;
             $directory = dirname($destination);
             if (!is_dir($directory) && !@mkdir($directory, 0775, true) && !is_dir($directory)) { return false; }
-            if (!@copy($source . '/' . $relative, $destination)) { return false; }
+            $original = $source . '/' . $relative;
+            $digest = @hash_file('sha256', $original);
+            if ($digest === false || !@copy($original, $destination) || @hash_file('sha256', $destination) !== $digest) {
+                return false;
+            }
         }
-        return true;
+        clearstatcache(true);
+        return self::listTree($target) === $files && self::listTree($source) === $files;
     }
 
     public static function removeTree($path) {
@@ -70,11 +80,14 @@ final class PagecoreUpdateFiles {
     }
 
     /** Total bytes of a tree, used for disk accounting before a snapshot. */
-    public static function treeBytes($root) {
+    public static function treeBytes($root): ?int {
+        $files = self::listTree($root);
+        if ($files === null) { return null; }
         $total = 0;
-        foreach (self::listTree($root) as $relative) {
+        foreach ($files as $relative) {
             $size = @filesize($root . '/' . $relative);
-            if ($size !== false) { $total += (int) $size; }
+            if ($size === false) { return null; }
+            $total += $size;
         }
         return $total;
     }

@@ -205,6 +205,7 @@ final class PagecoreUpdateArchive {
         }
 
         $present = PagecoreUpdateFiles::listTree($treeDirectory);
+        if ($present === null) { return new PagecoreUpdateArchiveResult(false, 'Could not enumerate the extracted archive completely.'); }
         $checked = 0;
         foreach ($present as $relative) {
             if ($relative === 'manifest.json') { continue; }

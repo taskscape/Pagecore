@@ -1,6 +1,17 @@
 (function (global) {
   'use strict';
 
+  function editRange(edit, delta) {
+    if (!edit) return null;
+    var type = edit.inputType;
+    if (!type || /^(insertText|insertLineBreak|insertParagraph|insertFromPaste)$/.test(type)) return edit;
+    if (!/^delete(?:ByCut|(?:Content|Word|SoftLine|HardLine)(?:Backward|Forward))$/.test(type)) return null;
+    if (edit.start !== edit.end) return edit;
+    if (delta < 0 && type.endsWith('Backward')) return { start: edit.start + delta, end: edit.end };
+    if (delta < 0 && type.endsWith('Forward')) return { start: edit.start, end: edit.end - delta };
+    return null;
+  }
+
   function create() {
     var previewGeneration = 0;
     var previewController = null;
@@ -14,20 +25,21 @@
       previewController = null;
     }
 
-    function adjustInsertions(next) {
+    function adjustInsertions(next, edit) {
       if (insertions.size && markdown !== next) {
-        var start = 0;
-        var oldEnd = markdown.length;
-        var newEnd = next.length;
-        while (start < oldEnd && start < newEnd && markdown[start] === next[start]) start++;
-        while (oldEnd > start && newEnd > start && markdown[oldEnd - 1] === next[newEnd - 1]) {
-          oldEnd--;
-          newEnd--;
-        }
+        var delta = next.length - markdown.length;
+        var range = editRange(edit, delta);
+        // Confirm that the reported selection accounts for all changed text.
+        var known = range && range.start >= 0 && range.end >= range.start && range.end <= markdown.length
+          && range.end + delta >= range.start && next.startsWith(markdown.slice(0, range.start))
+          && next.endsWith(markdown.slice(range.end));
         insertions.forEach(function (insertion) {
           if (insertion.offset === null) return;
-          if (insertion.offset >= oldEnd) insertion.offset += newEnd - oldEnd;
-          else if (insertion.offset > start) insertion.offset = null;
+          if (!known || (insertion.offset > range.start && insertion.offset < range.end)) {
+            insertion.offset = null;
+          } else if (insertion.offset >= range.end) {
+            insertion.offset += delta;
+          }
         });
       }
       markdown = next;

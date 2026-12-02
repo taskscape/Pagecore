@@ -18,6 +18,8 @@ internal static class EngineDeployment
     public static void Publish(EngineLayout.Plan plan, string remoteWebsite, string privateRoot,
         IEngineRemote remote, Action<string> log)
     {
+        var files = plan.Files.ToList();
+        var fingerprints = EngineLayout.VerifyFiles(plan, files);
         string live = remoteWebsite + "/cms";
         string deploymentLock = privateRoot + "/engine-deploy.lock";
         string id = Guid.NewGuid().ToString("N");
@@ -35,13 +37,13 @@ internal static class EngineDeployment
         {
             scratch = Directory.CreateTempSubdirectory("pagecore-engine-");
             string readback = Path.Combine(scratch.FullName, "readback");
-            var files = plan.Files.ToList();
             byte[]? configHash = null;
             if (replacing && remote.List(live).Contains("config.php"))
             {
                 string config = Path.Combine(scratch.FullName, "preserved-config.php");
                 remote.Download(live + "/config.php", config);
                 configHash = Fingerprint(config);
+                fingerprints.Add("config.php", configHash);
                 files.Add((config, "config.php"));
             }
 
@@ -51,7 +53,7 @@ internal static class EngineDeployment
             {
                 string destination = staged + "/" + relative;
                 remote.Upload(absolute, destination);
-                Verify(remote, destination, Fingerprint(absolute), readback);
+                Verify(remote, destination, fingerprints[relative], readback);
                 log($"  Verified {relative}");
             }
 
@@ -94,11 +96,8 @@ internal static class EngineDeployment
 
             try
             {
-                var liveFiles = remote.List(live);
-                if (!liveFiles.Contains("engine.php"))
-                    throw new IOException("The activated engine is missing engine.php.");
-                var engine = plan.Files.Single(file => file.Relative.Equals("engine.php", StringComparison.OrdinalIgnoreCase));
-                Verify(remote, live + "/engine.php", Fingerprint(engine.Absolute), readback);
+                foreach (var (_, relative) in files)
+                    Verify(remote, live + "/" + relative, fingerprints[relative], readback);
             }
             catch (Exception error)
             {

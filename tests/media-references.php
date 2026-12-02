@@ -12,6 +12,16 @@ media_reference_check(!PagecoreMediaReferences::matches($markdown, array($url . 
 media_reference_check(!PagecoreMediaReferences::matches('Plain text ' . $url, array($url)), 'Plain text was incorrectly treated as a declared media reference.');
 $reference = "![Hero][cover]\n\n[cover]: /cms/media-file.php?view=1&path=2026%2f08%2fphoto.png\n";
 media_reference_check(PagecoreMediaReferences::matches($reference, array($url)), 'A rendered reference image and equivalent upload path were missed.');
+$postUrl = 'https://example.test/blog/post/example/';
+$absoluteMedia = 'https://example.test/cms/media-file.php?path=2026%2F08%2Fphoto.png';
+foreach (array('/cms/./media-file.php?path=2026%2F08%2Fphoto.png',
+    '../../../cms/%2e/media-file.php?view=1&path=2026/08/photo.png',
+    '//EXAMPLE.test:443/cms/media-file.php?path=2026/08/photo.png') as $equivalent) {
+    media_reference_check(PagecoreMediaReferences::identity($equivalent, $postUrl) === $absoluteMedia,
+        'Rendered URL did not resolve to the managed endpoint: ' . $equivalent);
+}
+media_reference_check(PagecoreMediaReferences::identity('https://elsewhere.test/cms/media-file.php?path=2026/08/photo.png', $postUrl) !== $absoluteMedia,
+    'Resolving a reference must not turn a remote endpoint into a local asset.');
 media_reference_check(PagecoreMediaReferences::matches("[cover][]\n\n[cover]: $url\n", array($url)), 'A collapsed reference link was missed.');
 media_reference_check(PagecoreMediaReferences::matches("[cover]\n\n[cover]: $url\n", array($url)), 'A shortcut reference link was missed.');
 media_reference_check(!PagecoreMediaReferences::matches("[unused]: $url\n\nAn unused definition.", array($url)), 'An unused definition blocked deletion.');

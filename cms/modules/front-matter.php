@@ -7,6 +7,9 @@ final class PagecoreFrontMatter {
 
     public static function parse($raw, array $categories = array()) {
         $raw = str_replace(array("\r\n", "\r"), "\n", (string) $raw);
+        if (preg_match('//u', $raw) !== 1) {
+            return array('meta' => array(), 'body' => $raw, 'diagnostics' => array('Content is not valid UTF-8.'));
+        }
         $diagnostics = array();
         if (strncmp($raw, "---\n", 4) !== 0) { return array('meta' => array(), 'body' => $raw, 'diagnostics' => array()); }
         $lines = explode("\n", $raw);
@@ -22,7 +25,9 @@ final class PagecoreFrontMatter {
             }
             $key = strtolower($match[1]);
             if (array_key_exists($key, $meta)) { $diagnostics[] = 'Duplicate front-matter key: ' . $key . '.'; }
-            $meta[$key] = self::unquote(trim($match[2]));
+            $value = self::unquote(trim($match[2]));
+            if (preg_match('//u', $value) !== 1) { $diagnostics[] = 'Invalid UTF-8 in front-matter key: ' . $key . '.'; }
+            $meta[$key] = $value;
         }
         if (isset($meta['date']) && !self::validDate($meta['date'])) { $diagnostics[] = 'Invalid post date.'; }
         if (isset($meta['status']) && !in_array(strtolower($meta['status']), self::STATUSES, true)) { $diagnostics[] = 'Invalid post status.'; }

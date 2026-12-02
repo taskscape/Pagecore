@@ -1,13 +1,53 @@
 using PagecoreDeployer;
+using System.Security.Cryptography;
+using System.Text.Json;
 
 const string publicRoot = "/site/public_html";
 const string privateRoot = "/site/pagecore-private";
 const string live = publicRoot + "/cms";
 
+Run("incomplete source cannot replace the live engine", remote =>
+{
+    foreach (string missing in new[] { "runtime.php", "assets/editor.css" })
+    {
+        string file = Path.Combine(remote.Source, missing);
+        string bytes = File.ReadAllText(file);
+        File.Delete(file);
+        Fails(() => Publish(remote), missing);
+        Require(remote.Read(live + "/engine.php") == "old engine" && remote.List(privateRoot).Count == 0,
+            "An incomplete source touched the live or private engine paths.");
+        File.WriteAllText(file, bytes);
+    }
+});
+
+Run("files disappearing after confirmation cannot reach activation", remote =>
+{
+    var plan = EngineLayout.Resolve(remote.Source);
+    File.Delete(Path.Combine(remote.Source, "runtime.php"));
+    Fails(() => EngineDeployment.Publish(plan, publicRoot, privateRoot, remote, _ => { }), "runtime.php");
+    Require(remote.Renames == 0 && remote.List(privateRoot).Count == 0, "A changed source reached the server.");
+});
+
+Run("release archives verify their manifest before uploading", remote =>
+{
+    var plan = EngineLayout.Resolve(remote.Source);
+    string parent = Path.GetDirectoryName(remote.Source)!;
+    File.WriteAllText(Path.Combine(parent, "VERSION"), plan.Version);
+    var files = plan.Files.Select(file => new {
+        path = "cms/" + file.Relative,
+        sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file.Absolute)))
+    });
+    File.WriteAllText(Path.Combine(parent, "manifest.json"), JsonSerializer.Serialize(new { schema = 1, version = plan.Version, files }));
+    Require(EngineLayout.Resolve(remote.Source).Files.Count == plan.Files.Count, "A matching manifest did not validate.");
+    File.AppendAllText(Path.Combine(remote.Source, "assets/editor.css"), "unexpected bytes");
+    Fails(() => Publish(remote), "assets/editor.css does not match its release manifest");
+    Require(remote.Renames == 0 && remote.List(privateRoot).Count == 0, "An invalid release touched the server.");
+});
+
 Run("first install promotes a complete tree in one rename", remote =>
 {
     Publish(remote);
-    Require(remote.Read(live + "/engine.php") == "new engine", "The first install did not activate.");
+    Require(remote.Read(live + "/engine.php").Contains("new engine"), "The first install did not activate.");
     Require(remote.Read(live + "/modules/module.php") == "new module", "The first install missed a module.");
     Require(remote.Moves == 1, "The first install attempted to move an existing engine.");
     Require(remote.List(privateRoot).Count == 0, "The first install left a backup or lock.");
@@ -24,7 +64,7 @@ Run("first install verification failure returns the tree to private staging", re
 Run("complete staging and config preservation", remote =>
 {
     Publish(remote);
-    Require(remote.Read(live + "/engine.php") == "new engine", "The live engine did not switch.");
+    Require(remote.Read(live + "/engine.php").Contains("new engine"), "The live engine did not switch.");
     Require(remote.Read(live + "/modules/module.php") == "new module", "The module did not switch with the engine.");
     Require(remote.Read(live + "/config.php") == "server configuration", "The live configuration was lost.");
     string backup = remote.List(privateRoot).Single(name => name.StartsWith("engine-rollback-"));
@@ -60,12 +100,12 @@ Run("activation acknowledgement lost", remote =>
 {
     remote.LoseActivationReply = true;
     Publish(remote);
-    Require(remote.Read(live + "/engine.php") == "new engine", "A completed activation was not recognized.");
+    Require(remote.Read(live + "/engine.php").Contains("new engine"), "A completed activation was not recognized.");
 });
 
 Run("post-activation verification failure", remote =>
 {
-    remote.CorruptActivation = true;
+    remote.CorruptActivatedPath = "assets/editor.css";
     Fails(() => Publish(remote), "previous engine was restored");
     Require(remote.Read(live + "/engine.php") == "old engine", "Verification failure did not restore the old engine.");
 });
@@ -84,10 +124,7 @@ return;
 
 static void Publish(FixtureRemote remote)
 {
-    var plan = new EngineLayout.Plan { Root = remote.Source, Version = "2.50.1" };
-    plan.Files.Add((Path.Combine(remote.Source, "engine.php"), "engine.php"));
-    plan.Files.Add((Path.Combine(remote.Source, "module.php"), "modules/module.php"));
-    EngineDeployment.Publish(plan, publicRoot, privateRoot, remote, _ => { });
+    EngineDeployment.Publish(EngineLayout.Resolve(remote.Source), publicRoot, privateRoot, remote, _ => { });
 }
 
 static void Run(string name, Action<FixtureRemote> test, bool withEngine = true)
@@ -124,9 +161,14 @@ sealed class FixtureRemote : IEngineRemote, IDisposable
             File.WriteAllText(Local(website + "/cms/modules/module.php"), "old module");
             File.WriteAllText(Local(website + "/cms/config.php"), "server configuration");
         }
-        Directory.CreateDirectory(Source);
-        File.WriteAllText(Path.Combine(Source, "engine.php"), "new engine");
-        File.WriteAllText(Path.Combine(Source, "module.php"), "new module");
+        foreach (string name in EngineLayout.RequiredFiles)
+        {
+            string path = Path.Combine(Source, name);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, name);
+        }
+        File.WriteAllText(Path.Combine(Source, "engine.php"), "<?php define('PAGECORE_VERSION', '2.50.1'); // new engine");
+        File.WriteAllText(Path.Combine(Source, "modules", "module.php"), "new module");
     }
 
     public string Source => Path.Combine(_root.FullName, "source");
@@ -135,6 +177,7 @@ sealed class FixtureRemote : IEngineRemote, IDisposable
     public bool FailActivation { get; set; }
     public bool LoseActivationReply { get; set; }
     public bool CorruptActivation { get; set; }
+    public string? CorruptActivatedPath { get; set; }
     public bool FailRestore { get; set; }
     public int Renames { get; private set; }
     public int Moves { get; private set; }
@@ -169,6 +212,7 @@ sealed class FixtureRemote : IEngineRemote, IDisposable
             if (source.Contains("/engine-rollback-") && FailRestore) throw new IOException("simulated recovery failure");
             Directory.Move(Local(source), Local(target));
             if (activating && CorruptActivation) File.AppendAllText(Local(target + "/engine.php"), "bad bytes");
+            if (activating && CorruptActivatedPath is string path) File.AppendAllText(Local(target + "/" + path), "bad bytes");
             if (activating && LoseActivationReply) throw new IOException("simulated lost activation reply");
         }
     }

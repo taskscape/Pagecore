@@ -72,6 +72,28 @@ function request_operation($configFile, $action, array $parameters, $method = 'P
     return finish_operation_request(start_operation_request($configFile, $action, $parameters, $method, $writeFailures));
 }
 
+/** Simulate a rename after the first open by serving the replacement to every later reader. */
+final class OperationNavRaceStream {
+    public $context;
+    public static array $versions = array();
+    public static int $opens = 0;
+    private string $bytes = '';
+    private int $offset = 0;
+
+    public function url_stat($path, $flags) { return array('mode' => 0100644); }
+    public function stream_open($path, $mode, $options, &$openedPath) {
+        $this->bytes = self::$versions[min(self::$opens++, 1)];
+        return true;
+    }
+    public function stream_stat() { return array('size' => strlen($this->bytes)); }
+    public function stream_read($count) {
+        $bytes = substr($this->bytes, $this->offset, $count);
+        $this->offset += strlen($bytes);
+        return $bytes;
+    }
+    public function stream_eof() { return $this->offset >= strlen($this->bytes); }
+}
+
 $root = sys_get_temp_dir() . '/pagecore-operation-' . bin2hex(random_bytes(5));
 $content = $root . '/content';
 mkdir($content . '/posts', 0700, true);
@@ -144,6 +166,19 @@ cms_regenerate_indexes();
 
 $key = 'post:example';
 $publishedRevision = hash('sha256', $postData);
+$legacyPost = $content . '/posts/legacy-tags.md';
+file_put_contents($legacyPost, str_replace("---\nBody", "tags: \xa3\xf3\x64\x9f\n---\nBody", $postData));
+list($status, $legacyPublish, $legacyLogs) = request_operation($configFile, 'publish', array(
+    'key' => $key, 'revision' => $publishedRevision, 'markdown' => 'Unrelated post updated',
+));
+check_operation($status === 200 && ($legacyPublish['markdown'] ?? '') === 'Unrelated post updated'
+    && str_contains($legacyLogs, 'legacy-tags.md') && cms_post('legacy-tags') === null
+    && !in_array('legacy-tags', array_column(cms_posts(), 'slug'), true),
+    'An invalid UTF-8 post must be diagnosed and quarantined without preventing another post from publishing.');
+unlink($legacyPost);
+file_put_contents($postPath, $postData);
+cms_regenerate_indexes();
+$stalePost = cms_content_inventory()['posts'][0];
 list($status, $draftResponse) = request_operation($configFile, 'save-draft', array(
     'key' => $key, 'revision' => 'missing', 'base_revision' => $publishedRevision, 'markdown' => 'A newer draft',
 ));
@@ -153,6 +188,11 @@ $draftRevision = $draftResponse['draft']['revision'] ?? '';
 check_operation($status === 200 && $draftData !== null && $draftRevision !== ''
     && $draftResponse['draft']['base_revision'] === $publishedRevision && $draftResponse['draft']['markdown'] === 'A newer draft',
     'Saving a draft must return its revision and captured published base without exposing the storage footer.');
+list($status, ) = request_operation($configFile, 'delete-post', array(
+    'slug' => 'example', 'revision' => $stalePost['revision'], 'draft_revision' => $stalePost['draft_revision'],
+));
+check_operation($status === 409 && file_get_contents($postPath) === $postData && file_get_contents($draftPath) === $draftData,
+    'A post delete from an inventory that predates the draft must preserve published and draft bytes.');
 $publish = array('key' => $key, 'revision' => $publishedRevision, 'markdown' => 'Published changes', 'title' => 'This changes the posts index');
 list($status, ) = request_operation($configFile, 'publish', $publish + array('draft_revision' => 'missing'));
 check_operation($status === 409 && file_get_contents($postPath) === $postData && file_get_contents($draftPath) === $draftData,
@@ -230,6 +270,22 @@ check_operation($status === 200 && array_column($impact['references'], 'type') =
     'A reference in a restorable revision must still block deletion.');
 if ($backup !== false) { unlink($backup); }
 
+foreach (array('/cms/./media-file.php?path=' . $rel, '../../../cms/media-file.php?path=' . $rel,
+    '../../../sample-site/working-uploads/' . $rel) as $relativeMedia) {
+    file_put_contents($postPath, $postData . "\n![Cover]($relativeMedia)\n");
+    [$status, $impact] = request_operation($configFile, 'media-impact', array('rel' => $rel), 'GET');
+    check_operation($status === 200 && array_column($impact['references'], 'source') === array('posts/example.md'),
+        'A managed asset must be found through the post URL and equivalent path ' . $relativeMedia);
+    [$status] = request_operation($configFile, 'delete-media', array('rel' => $rel, 'revision' => hash_file('sha256', $image)));
+    check_operation($status === 409 && is_file($image), 'The equivalent post reference must prevent file deletion.');
+}
+file_put_contents($postPath, $postData);
+$relativeBackup = cms_backup('posts/example', $postData . "\n![Cover](../../../cms/media-file.php?path=$rel)\n");
+[$status, $impact] = request_operation($configFile, 'media-impact', array('rel' => $rel), 'GET');
+check_operation($status === 200 && array_column($impact['references'], 'type') === array('revision'),
+    'A restorable post revision must resolve references against the public post URL.');
+if ($relativeBackup !== false) { unlink($relativeBackup); }
+
 // Independent requests must serialize the reference scan, save and asset deletion.
 foreach (array('publish', 'save-draft') as $action) {
     $raceRel = 'race-' . $action . '.png';
@@ -268,6 +324,13 @@ copy($image, $root . '/uploads/' . $removed);
     'rel' => $removed, 'revision' => hash_file('sha256', $root . '/uploads/' . $removed),
 ));
 check_operation($status === 200, 'The fixture must delete the selected media before saving.');
+$missingRelative = '![Removed](../../../cms/./media-file.php?path=' . $removed . ')';
+foreach (array('save', 'save-draft') as $action) {
+    [$status] = request_operation($configFile, $action, array('key' => 'post:example', 'markdown' => $missingRelative,
+        'revision' => $action === 'save' ? hash_file('sha256', $postPath) : 'missing'));
+    check_operation($status === 409 && file_get_contents($postPath) === $postData && !is_file($draftPath),
+        $action . ' must reject a new missing reference resolved relative to the post.');
+}
 [$status] = request_operation($configFile, 'save-post-meta', array(
     'slug' => 'example', 'revision' => hash_file('sha256', $postPath),
     'image' => cms_absolute_url(cms_media_url($removed)),
@@ -353,6 +416,32 @@ $pagePublish = static function ($key, $title, $revision) use ($configFile) {
 };
 $authoredNav = array(array('label' => 'Custom first page', 'url' => '/first/', 'children' => array()));
 check_operation(cms_write_nav_json(json_encode($authoredNav)), 'Could not initialize the authored navigation.');
+$navFile = cms_nav_file();
+$newNav = array(array('label' => 'New menu', 'url' => '/second/', 'children' => array()));
+OperationNavRaceStream::$versions = array(file_get_contents($navFile), json_encode($newNav));
+stream_wrapper_register('pagecorenav', OperationNavRaceStream::class);
+$GLOBALS['CMS_CONFIG']['nav_file'] = 'pagecorenav://inventory';
+try {
+    $staleNav = cms_content_inventory()['nav'];
+    check_operation(OperationNavRaceStream::$opens === 1 && json_decode($staleNav['json'], true) === $authoredNav
+        && $staleNav['revision'] === hash('sha256', OperationNavRaceStream::$versions[0]),
+        'The inventory must pair displayed menu data with the revision of the same single read.');
+} finally {
+    unset($GLOBALS['CMS_CONFIG']['nav_file']);
+    stream_wrapper_unregister('pagecorenav');
+}
+$invalidMenuPath = $root . '/not-a-menu';
+check_operation(mkdir($invalidMenuPath), 'Could not create unreadable-navigation fixture.');
+$GLOBALS['CMS_CONFIG']['nav_file'] = $invalidMenuPath;
+check_operation(cms_nav_editor_snapshot()['revision'] === null, 'An unreadable navigation source must have no writable revision.');
+$GLOBALS['CMS_CONFIG']['nav_file'] = $invalidMenuPath . '/missing.json';
+check_operation(cms_nav_editor_snapshot()['revision'] === 'missing', 'A missing navigation file must retain its creation revision.');
+unset($GLOBALS['CMS_CONFIG']['nav_file']);
+file_put_contents($navFile, OperationNavRaceStream::$versions[1]);
+list($status, ) = request_operation($configFile, 'save-nav', array('revision' => $staleNav['revision'], 'json' => $staleNav['json']));
+check_operation($status === 409 && file_get_contents($navFile) === OperationNavRaceStream::$versions[1],
+    'A concurrent navigation write must survive a save from a stale inventory snapshot.');
+cms_write_nav_json(json_encode($authoredNav));
 list($status, $firstPage) = $pagePublish('home/first', 'Search', 'missing');
 check_operation($status === 200 && ($firstPage['url'] ?? null) === '/search-2/' && cms_page_source_url('/search/') === null,
     'A root-based page alias must use URL separators and leave a configured search route available.');
@@ -387,6 +476,12 @@ check_operation($status === 200 && ($restoredPage['url'] ?? null) === '/alpha-2/
 list($status, $secondPage) = $pagePublish('home/second', 'First', $secondPage['revision']);
 check_operation($status === 200 && ($secondPage['url'] ?? null) === '/first-2/',
     'Renaming a page must reserve the source routes of previously renamed pages.');
+list($status, $restoredPage) = request_operation($configFile, 'save', array(
+    'key' => 'home/first', 'revision' => $restoredPage['revision'], 'markdown' => "Edited body\n",
+));
+check_operation($status === 200 && cms_page_source_url('/alpha-2/') === '/first/' && cms_page_source_url('/alpha/') === null
+    && str_contains(file_get_contents($root . '/generated/sitemap.xml'), '<loc>https://example.test/alpha-2/</loc>'),
+    'A body-only edit must retain a previously suffixed alias after the shorter alias is freed.');
 list($status, ) = request_operation($configFile, 'create-region', array(
     'key' => 'home/fifth', 'revision' => 'missing',
     'markdown' => "---\ntitle: Fifth article\nurl: /alpha-2/\n---\nBody\n",
@@ -398,6 +493,23 @@ list($status, ) = request_operation($configFile, 'delete-page', array(
 ), 'POST', array('sitemap.xml'));
 check_operation($status === 500 && cms_page_source_url('/alpha-2/') === '/first/',
     'A failed page deletion must roll back without releasing the original alias.');
+$pageDraft = array('key' => 'home/first', 'base_revision' => $restoredPage['revision'], 'markdown' => 'First draft');
+list($status, $initialDraft) = request_operation($configFile, 'save-draft', $pageDraft + array('revision' => 'missing'));
+check_operation($status === 200, 'Could not initialize the page draft.');
+$stalePage = cms_content_inventory()['pages'][0];
+$pageDraft['markdown'] = 'Newer page draft';
+list($status, $newDraft) = request_operation($configFile, 'save-draft', $pageDraft + array('revision' => $initialDraft['draft']['revision']));
+check_operation($status === 200, 'Could not update the page draft.');
+$pageDraftPath = cms_draft_region_path('home/first');
+$pageDraftBytes = file_get_contents($pageDraftPath);
+$deletePage = array('key' => 'home/first', 'revision' => $stalePage['revision']);
+list($status, ) = request_operation($configFile, 'delete-page', $deletePage + array('draft_revision' => $stalePage['draft_revision']));
+check_operation($status === 409 && cms_page_source_url('/alpha-2/') === '/first/' && file_get_contents($pageDraftPath) === $pageDraftBytes,
+    'A stale page delete must preserve the newer draft and the published route.');
+list($status, ) = request_operation($configFile, 'delete-page', $deletePage + array('draft_revision' => $newDraft['draft']['revision']));
+$deletedDraftBackups = glob(cms_cfg('backup_dir') . '/.drafts/pages/home/first.*.md');
+check_operation($status === 200 && !is_file($pageDraftPath) && count($deletedDraftBackups) === 1
+    && file_get_contents($deletedDraftBackups[0]) === $pageDraftBytes, 'Deleting a reviewed page draft must keep a byte-exact private backup.');
 
 $pageWorkers = cms_with_resource_lock('generated-indexes', function () use ($configFile, $content) {
     $workers = array();

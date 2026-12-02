@@ -282,7 +282,7 @@ final class PagecoreUpdateInstaller {
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'stage', 'Could not install the recovery launcher beside the engine.', $from, $to);
             }
-            if (!$this->snapshot($installed)) {
+            if (!$this->snapshot($installed, $work)) {
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'snapshot', 'Could not store a rollback snapshot of the current engine.', $from, $to);
             }
@@ -375,12 +375,13 @@ final class PagecoreUpdateInstaller {
         return str_ends_with(strtolower($path), '.tar.gz') ? '.tar.gz' : '.zip';
     }
 
-    private function snapshot(array $installed) {
+    private function snapshot(array $installed, string $work) {
         if (!PagecoreUpdateState::ensureDirectory($this->workDirectory)) { return false; }
         $version = isset($installed['version']) ? $installed['version'] : '0.0.0';
         $stamp = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Ymd\THis.u') . bin2hex(random_bytes(4));
         $target = $this->workDirectory . '/rollback-' . preg_replace('~[^0-9A-Za-z._-]~', '', $version) . '-' . $stamp;
-        return PagecoreUpdateFiles::copyTree($this->cmsDirectory(), $target);
+        $staged = $work . '/snapshot';
+        return PagecoreUpdateFiles::copyTree($this->cmsDirectory(), $staged) && @rename($staged, $target);
     }
 
     private function pruneSnapshots() {

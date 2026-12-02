@@ -232,7 +232,7 @@ function cms_content_posts_url($page, $query, $category) {
                   <!-- Keep post editing and deletion together while the URL column remains the viewing route. -->
                   <div class="post-actions">
                     <a class="button button-primary" href="<?= cms_content_e($post['url']) ?>#cms-edit">Edit</a>
-                    <button type="button" class="button button-danger" data-action="delete-post" data-slug="<?= cms_content_e($post['slug']) ?>" data-revision="<?= cms_content_e($post['revision']) ?>" data-title="<?= cms_content_e($post['title']) ?>">Delete</button>
+                    <button type="button" class="button button-danger" data-action="delete-post" data-slug="<?= cms_content_e($post['slug']) ?>" data-revision="<?= cms_content_e($post['revision']) ?>" data-draft-revision="<?= cms_content_e($post['draft_revision']) ?>" data-title="<?= cms_content_e($post['title']) ?>">Delete</button>
                   </div>
                   <div class="status" role="status" aria-live="polite"></div>
                 </td>
@@ -340,7 +340,7 @@ function cms_content_posts_url($page, $query, $category) {
                       <div class="post-actions">
                         <a class="button button-primary" href="<?= cms_content_e($page['url']) ?>#cms-edit">Edit</a>
                         <?php if ($page['exists']): ?>
-                          <button type="button" class="button button-danger" data-action="delete-page" data-key="<?= cms_content_e($page['region']) ?>" data-revision="<?= cms_content_e($page['revision']) ?>" data-title="<?= cms_content_e($page['title']) ?>">Delete</button>
+                          <button type="button" class="button button-danger" data-action="delete-page" data-key="<?= cms_content_e($page['region']) ?>" data-revision="<?= cms_content_e($page['revision']) ?>" data-draft-revision="<?= cms_content_e($page['draft_revision']) ?>" data-title="<?= cms_content_e($page['title']) ?>">Delete</button>
                         <?php else: ?>
                           <span class="muted">No Markdown to delete</span>
                         <?php endif; ?>
@@ -417,9 +417,9 @@ function cms_content_posts_url($page, $query, $category) {
           <textarea id="nav-json" spellcheck="false"><?= cms_content_e($inventory['nav']['json']) ?></textarea>
         </label>
         <div>
-          <button type="button" class="button button-primary" id="save-nav">Save navigation</button>
+          <button type="button" class="button button-primary" id="save-nav"<?= $inventory['nav']['revision'] === null ? ' disabled' : '' ?>>Save navigation</button>
         </div>
-        <div class="status" id="nav-status" role="status" aria-live="polite"></div>
+        <div class="status" id="nav-status" role="status" aria-live="polite"><?= $inventory['nav']['revision'] === null ? 'Could not read the navigation file. Reload after correcting the file access.' : '' ?></div>
       </div>
       </div>
     </section>
@@ -538,7 +538,7 @@ function cms_content_posts_url($page, $query, $category) {
         if (!confirm('Delete the published post “' + title + '”? Its draft will also be removed.')) { return; }
         remove.disabled = true;
         setStatus(postStatus, 'Deleting...');
-        post('delete-post', { slug: remove.getAttribute('data-slug'), revision: remove.getAttribute('data-revision') })
+        post('delete-post', { slug: remove.dataset.slug, revision: remove.dataset.revision, draft_revision: remove.dataset.draftRevision })
           .then(function () {
             // Removing the row mirrors the server state without requiring a full inventory reload.
             postRow.remove();
@@ -557,7 +557,7 @@ function cms_content_posts_url($page, $query, $category) {
         if (!confirm('Delete the page content for “' + pageTitle + '”? Its draft will also be removed.')) { return; }
         removePage.disabled = true;
         setStatus(pageStatus, 'Deleting...');
-        post('delete-page', { key: removePage.getAttribute('data-key'), revision: removePage.getAttribute('data-revision') })
+        post('delete-page', { key: removePage.dataset.key, revision: removePage.dataset.revision, draft_revision: removePage.dataset.draftRevision })
           .then(function () {
             pageRow.setAttribute('data-content-missing', '1');
             pageRow.querySelector('[data-page-status]').innerHTML = '<span class="tag tag-missing">Missing Markdown</span>';
@@ -598,7 +598,7 @@ function cms_content_posts_url($page, $query, $category) {
       var submitted = navJson.value;
       saveNav.disabled = true;
       setStatus(navStatus, 'Saving navigation...');
-      post('save-nav', { json: submitted, revision: cfg.navRevision || 'missing' })
+      post('save-nav', { json: submitted, revision: cfg.navRevision })
         .then(function (res) {
           cfg.navRevision = res.revision || cfg.navRevision;
           if (navJson.value === submitted) {

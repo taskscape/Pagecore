@@ -87,13 +87,60 @@ try {
         if ($null -ne $heldReceipt) { $heldReceipt.Dispose() }
     }
 
+    foreach ($phase in @('legacy-retired', 'retired', 'activated', 'before-version', 'before-receipt')) {
+        $recoverySite = Join-Path $testRoot $phase
+        $liveCms = Join-Path $recoverySite 'cms'
+        $interrupted = Join-Path $recoverySite ('.pagecore-install-' + [guid]::NewGuid().ToString('N'))
+        $interruptedStage = Join-Path $interrupted 'payload/cms'
+        $oldConfig = '<?php return array("site_name" => "Original site");'
+        New-Item -ItemType Directory -Path $liveCms, $interruptedStage -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $liveCms 'config.php'), $oldConfig)
+        [System.IO.File]::WriteAllText((Join-Path $liveCms 'engine.php'), '<?php // previous engine')
+        [System.IO.File]::WriteAllText((Join-Path $interruptedStage 'engine.php'), '<?php // uncommitted engine')
+        [System.IO.File]::WriteAllText((Join-Path $recoverySite 'VERSION'), 'previous version')
+        [System.IO.File]::WriteAllText((Join-Path $recoverySite '.pagecore-release.json'), '{"previous":"receipt"}')
+        if ($phase -ne 'legacy-retired') {
+            [System.IO.File]::WriteAllText((Join-Path $interrupted 'activation-pending'), 'upgrade')
+        }
+        [System.IO.Directory]::Move($liveCms, (Join-Path $interrupted 'previous-cms'))
+        if ($phase -in @('activated', 'before-version', 'before-receipt')) {
+            [System.IO.Directory]::Move($interruptedStage, $liveCms)
+        }
+        if ($phase -in @('before-version', 'before-receipt')) {
+            [System.IO.File]::WriteAllText((Join-Path $interrupted 'metadata-pending'), 'publishing')
+            if ($phase -eq 'before-receipt') {
+                [System.IO.File]::Move((Join-Path $recoverySite 'VERSION'), (Join-Path $interrupted 'previous-version'))
+                [System.IO.File]::WriteAllText((Join-Path $recoverySite 'VERSION'), 'partially published version')
+            }
+            $priorState = Get-TestTreeState $recoverySite
+            $blocked = $false
+            try {
+                & (Join-Path $PSScriptRoot 'Install-PagecoreRelease.ps1') -Archive $release.Archive -SiteRoot $recoverySite
+            } catch {
+                $blocked = $_.Exception.Message -like '*interrupted release install needs recovery*' -and $_.Exception.Message.Contains($interrupted)
+                if (-not $blocked) { throw }
+            }
+            if (-not $blocked -or (Get-TestTreeState $recoverySite) -cne $priorState) {
+                throw "A retry changed ambiguous interrupted-install state at $phase."
+            }
+            continue
+        }
+
+        & (Join-Path $PSScriptRoot 'Install-PagecoreRelease.ps1') -Archive $release.Archive -SiteRoot $recoverySite
+        & (Join-Path $PSScriptRoot 'Test-PagecoreDeployment.ps1') -SiteRoot $recoverySite
+        if (Test-Path -LiteralPath $interrupted) { throw "Retry left the prior transaction pending at $phase." }
+        if ([System.IO.File]::ReadAllText((Join-Path $liveCms 'config.php')) -cne $oldConfig) {
+            throw "Retry lost the previous configuration at $phase."
+        }
+    }
+
     Add-Content -LiteralPath (Join-Path $site 'cms\engine.php') -Value '// drift'
     $driftDetected = $false
     try { & (Join-Path $PSScriptRoot 'Test-PagecoreDeployment.ps1') -SiteRoot $site } catch {
         $driftDetected = $_.Exception.Message -like '*Deployment drift detected*'
     }
     if (-not $driftDetected) { throw 'Deployment drift was not detected.' }
-    Write-Host "Release artifact $($release.Version) build/install, guard preservation, rollback and drift checks passed."
+    Write-Host "Release artifact $($release.Version) build/install, guard preservation, interrupted-install recovery, rollback and drift checks passed."
 } finally {
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
 }

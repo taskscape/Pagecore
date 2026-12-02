@@ -5,6 +5,22 @@ require dirname(__DIR__) . '/cms/modules/update-installer.php';
 $failures = array();
 function installer_check($condition, $message) { global $failures; if (!$condition) { $failures[] = $message; } }
 
+final class InstallerUnreadableTree {
+    public $context;
+    private $entries = array();
+
+    public function url_stat($path, $flags) { return stat(__DIR__); }
+
+    public function dir_opendir($path, $options) {
+        if ($path !== 'installerunreadable://parent') { return false; }
+        $this->entries = array('.', '..', 'nested');
+        return true;
+    }
+
+    public function dir_readdir() { return array_shift($this->entries) ?? false; }
+    public function dir_closedir() { return true; }
+}
+
 $oldCommit = str_repeat('a', 40);
 $newCommit = str_repeat('b', 40);
 $hosts = array('github.com');
@@ -173,7 +189,28 @@ installer_check(!PagecoreUpdateState::maintenanceActive($root . '/private/state'
 $snapshots = installer_make($site, $root, $archive, $hosts)->snapshots();
 installer_check(count($snapshots) === 1 && $snapshots[0]['version'] === '2.49.0', 'A rollback snapshot of the previous engine was not kept.');
 installer_check(strpos((string) file_get_contents($snapshots[0]['path'] . '/engine.php'), 'old engine') !== false, 'The snapshot does not hold the previous engine.');
+installer_check(PagecoreUpdateFiles::listTree($snapshots[0]['path']) === array('build.json', 'config.php', 'engine.php', 'modules/sample.php'),
+    'The published snapshot does not contain the complete previous tree.');
+installer_check(file_get_contents($snapshots[0]['path'] . '/config.php') === "<?php return array('site' => 'local');\n"
+    && str_contains(file_get_contents($snapshots[0]['path'] . '/modules/sample.php'), "'old'"),
+    'The published snapshot did not preserve the previous module and configuration bytes.');
 PagecoreUpdateFiles::removeTree($root);
+
+/* ---------------------------------------------- incomplete snapshot scans */
+stream_wrapper_register('installerunreadable', InstallerUnreadableTree::class);
+try {
+    foreach (array('unreadable-root', 'parent') as $source) {
+        $source = 'installerunreadable://' . $source;
+        $target = $root . '/snapshot';
+        installer_check(is_dir($source) && PagecoreUpdateFiles::listTree($source) === null,
+            'A failed directory scan was indistinguishable from an empty tree: ' . $source);
+        installer_check(!PagecoreUpdateFiles::copyTree($source, $target) && !file_exists($target),
+            'An incomplete tree was reported as copied: ' . $source);
+    }
+} finally {
+    stream_wrapper_unregister('installerunreadable');
+    PagecoreUpdateFiles::removeTree($root);
+}
 
 /* ---------------------------------------- a stale decision cannot downgrade */
 mkdir($root, 0700, true);

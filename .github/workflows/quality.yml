@@ -37,6 +37,9 @@ jobs:
       - name: Release artifact and hidden hardening files
         shell: powershell
         run: npm run release:test
+      - name: Release publication recovery
+        shell: powershell
+        run: npm run release:test-feed
   release-artifact-linux:
     runs-on: ubuntu-latest
     steps:
@@ -44,3 +47,6 @@ jobs:
       - name: Release artifact and hidden hardening files
         shell: pwsh
         run: ./scripts/Test-ReleaseArtifact.ps1
+      - name: Release publication recovery
+        shell: pwsh
+        run: ./scripts/Test-ReleaseFeed.ps1

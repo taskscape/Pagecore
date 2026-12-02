@@ -3,8 +3,8 @@ error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 ini_set('display_errors', '0');
 
 $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-$root = dirname(__DIR__);
-require_once $root . '/cms/request-guard.php';
+$pagecoreDocumentRoot = dirname(__DIR__);
+require_once $pagecoreDocumentRoot . '/cms/request-guard.php';
 $path = pagecore_request_path($_SERVER['REQUEST_URI']);
 
 if ($path === false || pagecore_request_is_denied(
@@ -21,7 +21,7 @@ if ($path === false || pagecore_request_is_denied(
 // inspect a title-derived route would otherwise make PHP's built-in server
 // dispatch the same script after the engine has already bootstrapped.
 if (preg_match('~^/sample-site/[^/]+\.php$~', $path)
-    && pagecore_public_file($root, $path) !== false) {
+    && pagecore_public_file($pagecoreDocumentRoot, $path) !== false) {
     return false;
 }
 
@@ -65,11 +65,11 @@ if (preg_match('~^/sample-site/post/([a-z0-9-]+)/?$~', $path, $m)) {
     return true;
 }
 
-if (preg_match('~^/sample-site/working-uploads/(.+)$~', $path, $match)) {
-    $config = require __DIR__ . '/config.php';
-    $file = pagecore_public_file($config['uploads_dir'], $match[1]);
-    if ($file !== false && preg_match('~\.(?:jpe?g|png|gif|webp|pdf)$~i', $file)) { readfile($file); return true; }
-    http_response_code(404); echo 'Not found'; return true;
+if (is_string($uri) && preg_match('~^/sample-site/working-uploads/(.+)$~D', $uri, $match)) {
+    // Mirror the production rewrite without re-decoding a literal percent in the filename.
+    $_GET['path'] = rawurldecode($match[1]);
+    require $pagecoreDocumentRoot . '/cms/media-file.php';
+    return true;
 }
 
 if ($path === '/sample-site/search-index.json' || $path === '/sample-site/sitemap.xml') {
@@ -83,7 +83,7 @@ if ($path === '/sample-site/search-index.json' || $path === '/sample-site/sitema
     http_response_code(404); echo 'Not found'; return true;
 }
 
-$file = pagecore_public_file($root, $path);
+$file = pagecore_public_file($pagecoreDocumentRoot, $path);
 if ($file !== false) {
     return false;
 }

@@ -1,6 +1,6 @@
 {
   "name": "pagecore",
-  "version": "2.58.0",
+  "version": "2.59.0",
   "private": true,
   "description": "Pagecore CMS sample site and end-to-end tests.",
   "scripts": {
@@ -56,7 +56,8 @@
     "test:update-installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-UpdateInstaller.ps1",
     "test:update-cron-auth": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-UpdateCronAuth.ps1",
     "release:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Build-PagecoreRelease.ps1",
-    "release:test": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-ReleaseArtifact.ps1"
+    "release:test": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-ReleaseArtifact.ps1",
+    "release:test-feed": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-ReleaseFeed.ps1"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0"

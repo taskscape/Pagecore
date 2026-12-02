@@ -1,8 +1,8 @@
 <?php
 
-require __DIR__ . '/engine.php';
+require_once __DIR__ . '/engine.php';
 
-$rel = isset($_GET['path']) ? (string) $_GET['path'] : '';
+$rel = is_string($_GET['path'] ?? null) ? $_GET['path'] : '';
 $ext = strtolower(pathinfo($rel, PATHINFO_EXTENSION));
 $types = array(
     'jpg' => 'image/jpeg',
