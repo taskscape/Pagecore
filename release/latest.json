@@ -1,13 +1,13 @@
 {
   "schema": 1,
   "channel": "main",
-  "version": "2.58.0",
-  "commit": "f32250aff3dc60e5d736194256b5e0740c6480bd",
-  "commit_time": "2026-12-02T04:51:40Z",
-  "published_at": "2026-12-02T04:51:13Z",
-  "archive_url": "https://github.com/taskscape/Pagecore/releases/download/build-f32250a/pagecore-2.58.0-f32250a.zip",
-  "archive_sha256": "8bd31c9b01c5eed14a8f18c49c2d12c15cd37931e86fa57658928a12506d0f33",
-  "archive_bytes": 171033,
+  "version": "2.59.0",
+  "commit": "e7d426a5443d465aefcddbc75206e3958fd65755",
+  "commit_time": "2026-12-02T05:58:56Z",
+  "published_at": "2026-12-02T06:07:29Z",
+  "archive_url": "https://github.com/taskscape/Pagecore/releases/download/build-e7d426a/pagecore-2.59.0-e7d426a.zip",
+  "archive_sha256": "8fb0b21d69e3865775edd73858af564665f32558224255ae4a2beceb9b9d6dc8",
+  "archive_bytes": 173547,
   "min_php": "8.3.0",
-  "notes_url": "https://github.com/taskscape/Pagecore/compare/477446b...f32250a"
+  "notes_url": "https://github.com/taskscape/Pagecore/compare/f32250a...e7d426a"
 }
