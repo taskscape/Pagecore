@@ -60,6 +60,6 @@
     "release:test-feed": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-ReleaseFeed.ps1"
   },
   "devDependencies": {
-    "@playwright/test": "^1.63.0"
+    "@playwright/test": "^1.65.1"
   }
 }
