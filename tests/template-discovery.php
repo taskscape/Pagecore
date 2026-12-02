@@ -15,6 +15,10 @@ try {
     template_check($first['keys'] === array('about/body', 'hero/title'), 'Initial template keys were not discovered accurately.');
     template_check(!$first['truncated'], 'Small bounded discovery was incorrectly reported as truncated.');
 
+    $siteDefault = PagecoreTemplateDiscovery::discover($root, array(''), 20);
+    template_check($siteDefault['keys'] === $first['keys'] && $siteDefault['diagnostics'] === array(),
+        'The empty template root sentinel must discover templates in the site root and its subdirectories.');
+
     $cached = PagecoreTemplateDiscovery::discover($root, array('home.php', 'pages'), 20, $first['cache']);
     template_check($cached['keys'] === $first['keys'], 'Cached discovery changed stable template keys.');
 

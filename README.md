@@ -455,7 +455,8 @@ sitemaps, and anonymous detail routes. The WordPress importer defaults to
 `--include-non-public=1` acknowledgement. Non-public imported posts remain in
 `content/posts/` for authenticated review, while non-public imported pages are
 staged under `content/.drafts/imported-pages/` and never added to public search
-configuration or navigation.
+configuration or navigation. The importer skips password-protected posts and
+pages and reports their count, including when non-public import is enabled.
 
 ### 7. Configure search and sitemap inputs
 

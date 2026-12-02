@@ -16,6 +16,7 @@ function cms_update_defaults($config) {
     // Optional trust store for hosts whose PHP ships without a CA bundle.
     // It selects which authorities are trusted; it cannot disable verification.
     if (!isset($config['update_ca_bundle'])) { $config['update_ca_bundle'] = ''; }
+    if (!isset($config['update_php_cli'])) { $config['update_php_cli'] = ''; }
     foreach (array('update_apply' => false, 'update_auto_apply' => true, 'update_check_on_admin' => true, 'update_allow_downgrade' => false) as $key => $default) {
         if (!isset($config[$key])) { $config[$key] = $default; }
     }
@@ -78,6 +79,10 @@ function cms_update_config_errors($config) {
     } elseif ($config['update_ca_bundle'] !== '' && !cms_config_is_absolute_path($config['update_ca_bundle'])) {
         $errors[] = 'update_ca_bundle must be an absolute path';
     }
+    $phpCli = $config['update_php_cli'] ?? '';
+    if ($phpCli !== '' && !cms_config_is_absolute_path($phpCli)) {
+        $errors[] = 'update_php_cli must be empty or an absolute path';
+    }
     // An empty key disables the cron endpoint; a short or placeholder key is a misconfiguration.
     $key = $config['update_cron_key'];
     if (!is_string($key)) {
@@ -111,7 +116,7 @@ function cms_validate_config($config, $production) {
     if (!isset($config['generated_dir']) && isset($config['site_root'])) { $config['generated_dir'] = $config['site_root']; }
     if (!isset($config['timezone'])) { $config['timezone'] = 'UTC'; }
     $config = cms_update_defaults($config);
-    $requiredStrings =array('session_name', 'username', 'password_hash', 'content_dir', 'backup_dir', 'site_root', 'site_url', 'site_name', 'timezone', 'uploads_dir', 'uploads_url', 'post_url', 'base_url', 'cms_url');
+    $requiredStrings = array('session_name', 'username', 'password_hash', 'content_dir', 'backup_dir', 'site_root', 'site_url', 'site_name', 'timezone', 'uploads_dir', 'uploads_url', 'post_url', 'base_url', 'cms_url');
     foreach ($requiredStrings as $key) {
         if (!isset($config[$key]) || !is_string($config[$key]) || trim($config[$key]) === '') { $errors[] = $key . ' must be a non-empty string'; }
     }
@@ -127,24 +132,24 @@ function cms_validate_config($config, $production) {
         $seenPaths[$normalized] = $key;
         $config[$key] = rtrim($config[$key], '/\\');
     }
-    if (isset($config['session_name']) && !preg_match('~^[A-Za-z][A-Za-z0-9_-]{0,63}$~', $config['session_name'])) {
+    if (is_string($config['session_name'] ?? null) && !preg_match('~^[A-Za-z][A-Za-z0-9_-]{0,63}$~', $config['session_name'])) {
         $errors[] = 'session_name contains unsupported characters';
     }
-    if (isset($config['password_hash']) && password_get_info($config['password_hash'])['algoName'] === 'unknown') {
+    if (is_string($config['password_hash'] ?? null) && password_get_info($config['password_hash'])['algoName'] === 'unknown') {
         $errors[] = 'password_hash is not a supported password hash';
     }
-    if (isset($config['site_url']) && filter_var($config['site_url'], FILTER_VALIDATE_URL) === false) { $errors[] = 'site_url must be an absolute URL'; }
-    if (isset($config['timezone'])) {
+    if (is_string($config['site_url'] ?? null) && filter_var($config['site_url'], FILTER_VALIDATE_URL) === false) { $errors[] = 'site_url must be an absolute URL'; }
+    if (is_string($config['timezone'] ?? null)) {
         try { new DateTimeZone($config['timezone']); }
         catch (Throwable $error) { $errors[] = 'timezone must be a valid IANA timezone'; }
     }
-    if (isset($config['post_url'])) {
+    if (is_string($config['post_url'] ?? null)) {
         $placeholders = substr_count($config['post_url'], '{slug}');
         if ($placeholders > 1) { $errors[] = 'post_url must contain {slug} at most once'; }
         elseif ($placeholders === 0) { $config['post_url'] = rtrim($config['post_url'], '/') . '/{slug}/'; }
     }
     foreach (array('base_url', 'cms_url') as $key) {
-        if (isset($config[$key])) {
+        if (is_string($config[$key] ?? null)) {
             $normalized = PagecoreRoutes::normalizePrefix($config[$key]);
             if ($normalized === null) { $errors[] = $key . ' must be a root-relative URL prefix without traversal, query, or fragment'; }
             else { $config[$key] = $normalized; }
@@ -162,29 +167,28 @@ function cms_validate_config($config, $production) {
     foreach (array('categories', 'search_pages', 'allowed_ext', 'trusted_proxies', 'sitemap_extra_routes', 'static_media_references', 'template_roots') as $key) {
         if (!isset($config[$key]) || !is_array($config[$key])) { $errors[] = $key . ' must be an array'; }
     }
-    if (isset($config['template_roots']) && is_array($config['template_roots'])) {
-        foreach ($config['template_roots'] as $root) {
-            if (!is_string($root) || preg_match('~(?:^|[\\/])\.\.?(?:[\\/]|$)~', $root) || cms_config_is_absolute_path($root)) {
-                $errors[] = 'template_roots contains an invalid relative path'; break;
-            }
+    $uniqueLists = array(
+        'template_roots' => array(
+            static fn ($path) => is_string($path) && !preg_match('~(?:^|/)\.\.?(?:/|$)~', str_replace('\\', '/', $path))
+                && !cms_config_is_absolute_path($path),
+            'relative path',
+        ),
+        'static_media_references' => array(PagecoreRoutes::isLocalRoute(...), 'local route'),
+        'sitemap_extra_routes' => array(PagecoreRoutes::isLocalRoute(...), 'local route'),
+    );
+    foreach ($uniqueLists as $key => [$isValid, $description]) {
+        if (!is_array($config[$key])) { continue; }
+        if (array_filter($config[$key], $isValid) !== $config[$key]) {
+            $errors[] = $key . ' contains an invalid ' . $description;
+        } else {
+            $config[$key] = array_values(array_unique($config[$key]));
         }
-        $config['template_roots'] = array_values(array_unique($config['template_roots']));
-    }
-    if (isset($config['static_media_references']) && is_array($config['static_media_references'])) {
-        foreach ($config['static_media_references'] as $route) {
-            if (!PagecoreRoutes::isLocalRoute($route)) { $errors[] = 'static_media_references contains an invalid local route'; break; }
-        }
-        $config['static_media_references'] = array_values(array_unique($config['static_media_references']));
-    }
-    if (isset($config['sitemap_extra_routes']) && is_array($config['sitemap_extra_routes'])) {
-        foreach ($config['sitemap_extra_routes'] as $route) {
-            if (!PagecoreRoutes::isLocalRoute($route)) { $errors[] = 'sitemap_extra_routes contains an invalid local route'; break; }
-        }
-        $config['sitemap_extra_routes'] = array_values(array_unique($config['sitemap_extra_routes']));
     }
     if (isset($config['categories']) && is_array($config['categories'])) {
         foreach ($config['categories'] as $slug => $definition) {
-            if (!preg_match('~^[a-z0-9-]+$~', (string) $slug) || !is_array($definition) || count($definition) < 2 || trim((string) $definition[0]) === '' || !preg_match('~^(https?://|/)~', (string) $definition[1])) {
+            if (!preg_match('~^[a-z0-9-]+$~', (string) $slug) || !is_array($definition)
+                || !is_string($definition[0] ?? null) || trim($definition[0]) === ''
+                || !is_string($definition[1] ?? null) || !preg_match('~^(https?://|/)~', $definition[1])) {
                 $errors[] = 'categories contains an invalid definition';
                 break;
             }
@@ -202,9 +206,14 @@ function cms_validate_config($config, $production) {
         else { $config['date_months'] = array_values($months); }
     }
     if (isset($config['allowed_ext']) && is_array($config['allowed_ext'])) {
-        $extensions = array_values(array_unique(array_map('strtolower', $config['allowed_ext'])));
-        if (!$extensions || array_diff($extensions, array('jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf'))) { $errors[] = 'allowed_ext contains an unsafe or unsupported extension'; }
-        $config['allowed_ext'] = $extensions;
+        $strings = array_filter($config['allowed_ext'], 'is_string');
+        $extensions = array_values(array_unique(array_map('strtolower', $strings)));
+        if ($strings !== $config['allowed_ext'] || !$extensions
+            || array_diff($extensions, array('jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf'))) {
+            $errors[] = 'allowed_ext contains an unsafe or unsupported extension';
+        } else {
+            $config['allowed_ext'] = $extensions;
+        }
     }
     $positiveIntegers = array('session_hours', 'backup_keep', 'login_rate_window_seconds', 'login_rate_source_limit', 'login_rate_account_limit', 'audit_max_bytes', 'max_upload_mb', 'max_request_bytes', 'max_content_bytes', 'max_nav_bytes', 'max_metadata_bytes', 'max_title_bytes', 'max_identifier_bytes', 'max_query_bytes', 'max_image_width', 'max_image_height', 'max_image_pixels', 'max_upload_storage_bytes', 'max_upload_files', 'max_uploads_per_month', 'media_page_size', 'max_media_page_size', 'max_inventory_page_size', 'max_inventory_items', 'max_template_files', 'max_search_query_bytes', 'max_search_index_bytes', 'max_search_index_items', 'max_search_results', 'search_results_per_page');
     foreach ($positiveIntegers as $key) {
@@ -216,7 +225,7 @@ function cms_validate_config($config, $production) {
         foreach (array('require_https', 'cookie_secure', 'hsts') as $key) {
             if (empty($config[$key])) { $errors[] = 'production requires ' . $key; }
         }
-        if (isset($config['site_url']) && stripos($config['site_url'], 'https://') !== 0) { $errors[] = 'production site_url must use HTTPS'; }
+        if (is_string($config['site_url'] ?? null) && stripos($config['site_url'], 'https://') !== 0) { $errors[] = 'production site_url must use HTTPS'; }
     }
     return array($config, array_values(array_unique($errors)));
 }

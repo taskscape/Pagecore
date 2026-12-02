@@ -7,7 +7,14 @@
     var MEDIA = CFG.media;
     var TOKEN = CFG.token || '';
     var VERSION = CFG.version || '';
-    var CLIENT = window.PagecoreAdminClient.create(CFG);
+    var sessionExpired = false;
+    var recoveringSession = false;
+    var sessionMessage = '';
+    var CLIENT = window.PagecoreAdminClient.create(CFG, function () {
+        sessionExpired = true;
+        sessionMessage = 'Your editing session expired. Sign in, then resume editing here.';
+        syncSessionRecovery();
+    });
     var VIEW = window.PagecoreEditorView;
 
     /* ---------------------------------------------------------- helpers */
@@ -34,6 +41,44 @@
         ta.selectionStart = ta.selectionEnd = pos;
         ta.dispatchEvent(new Event('input'));
         ta.focus();
+    }
+
+    function syncSessionRecovery(resumed) {
+        document.querySelectorAll('.cms-session-recovery').forEach(function (controls) {
+            controls.hidden = !sessionExpired;
+            controls.querySelector('span').textContent = sessionMessage;
+            controls.querySelector('button').disabled = recoveringSession;
+        });
+        if (activePanel) activePanel._syncSession(resumed);
+    }
+
+    function sessionRecovery() {
+        var controls = h('div', 'cms-session-recovery');
+        controls.hidden = !sessionExpired;
+        var notice = h('span', null, sessionMessage);
+        notice.setAttribute('role', 'alert');
+        var signIn = h('a', null, 'Sign in again');
+        signIn.href = CFG.login;
+        signIn.target = '_blank';
+        signIn.rel = 'noopener';
+        var resume = h('button', 'cms-btn cms-btn-ghost', 'Resume editing');
+        resume.type = 'button';
+        resume.disabled = recoveringSession;
+        resume.addEventListener('click', function () {
+            if (recoveringSession) return;
+            recoveringSession = true;
+            syncSessionRecovery();
+            CLIENT.refreshSession().then(function () {
+                sessionExpired = false;
+            }).catch(function (err) {
+                sessionMessage = err.message || 'Could not refresh the editing session.';
+            }).finally(function () {
+                recoveringSession = false;
+                syncSessionRecovery(!sessionExpired);
+            });
+        });
+        controls.append(notice, signIn, resume);
+        return controls;
     }
 
     /* ---------------------------------------------------------- toolbar */
@@ -75,6 +120,7 @@
         });
         bar.appendChild(out);
         bar.appendChild(logoutStatus);
+        bar.appendChild(sessionRecovery());
         document.body.appendChild(bar);
     }
 
@@ -187,6 +233,14 @@
         });
     }
 
+    function inlinePreviewMatches(markdown, signature) {
+        return api('preview', { markdown: markdown }).then(function (preview) {
+            var rendered = document.createElement('div');
+            rendered.innerHTML = preview.html;
+            return window.PagecoreEditorState.inlineContentSignature(rendered) === signature;
+        });
+    }
+
     function saveInline(state) {
         if (!state.active || !state.ready || state.busy) return;
         var unchanged = regionContentHtml(state.region) === state.editingHtml;
@@ -212,10 +266,8 @@
         var expectedContent = window.PagecoreEditorState.inlineContentSignature(state.region);
         // Freeze the submitted snapshot until validation and publishing finish.
         state.surfaces.forEach(function (surface) { surface.setAttribute('contenteditable', 'false'); });
-        var validation = unchanged ? Promise.resolve() : api('preview', { markdown: markdown }).then(function (preview) {
-            var rendered = document.createElement('div');
-            rendered.innerHTML = preview.html;
-            if (window.PagecoreEditorState.inlineContentSignature(rendered) !== expectedContent) {
+        var validation = unchanged ? Promise.resolve() : inlinePreviewMatches(markdown, expectedContent).then(function (matches) {
+            if (!matches) {
                 throw new Error('This edit cannot be saved inline without changing formatting. Use Edit to update the Markdown.');
             }
         });
@@ -278,7 +330,6 @@
             });
             btn.addEventListener('click', function (ev) {
                 ev.preventDefault(); ev.stopPropagation();
-                cancelInline(state, false);
                 openEditor(el, btn);
             });
             actions.appendChild(save);
@@ -337,12 +388,23 @@
     }
 
     function openEditor(regionEl, opener) {
-        if (regionEl._cmsInlineState && regionEl._cmsInlineState.active) {
-            cancelInline(regionEl._cmsInlineState, false);
-        }
+        var inline = regionEl._cmsInlineState;
+        if (inline && inline.busy) return;
         if (activePanel) {
             closeEditor(activePanel, false);
             if (activePanel) return;
+        }
+        var inlineTransfer = null;
+        if (inline && inline.active && inline.ready && regionContentHtml(regionEl) !== inline.editingHtml) {
+            try {
+                inlineTransfer = {
+                    markdown: window.PagecoreEditorState.inlineMarkdown(regionEl),
+                    signature: window.PagecoreEditorState.inlineContentSignature(regionEl),
+                    revision: inline.revision
+                };
+            } catch (err) {
+                if (!confirm('This inline edit cannot be converted to Markdown. Discard these changes and open Markdown?')) return;
+            }
         }
         var key = regionEl.getAttribute('data-cms-key');
         var isPost = key.indexOf('post:') === 0;
@@ -357,6 +419,7 @@
         var reviewGeneration = 0;
         var pendingUploads = 0;
         var failedUploads = [];
+        var mediaPicker = null;
 
         var overlay = h('div', 'cms-overlay');
         overlay.addEventListener('click', function () { closeEditor(panel, false); });
@@ -388,6 +451,7 @@
         panel.appendChild(body);
 
         var draftState = h('div', 'cms-draft-state');
+        draftState.appendChild(sessionRecovery());
         var draftMessage = h('div', null, 'Loading…');
         var draftReview = h('details', 'cms-draft-review');
         draftReview.hidden = true;
@@ -576,7 +640,7 @@
             return activePanel === panel;
         }
         function canMutate() {
-            return isOpen() && !busy && !ta.disabled && !panel._hasUploads;
+            return isOpen() && !busy && !ta.disabled && !panel._hasUploads && !sessionExpired;
         }
         function markDirty() {
             editGeneration += 1;
@@ -601,9 +665,10 @@
             discardBtn.disabled = disabled || !currentDraft;
             rebaseBtn.disabled = disabled || reviewedRevision === null;
             uploadFailures.hidden = failedUploads.length === 0;
-            retryUploads.disabled = discardUploads.disabled = busy || pendingUploads > 0;
+            discardUploads.disabled = busy || pendingUploads > 0;
+            retryUploads.disabled = discardUploads.disabled || sessionExpired;
             uploadFailureMessage.textContent = failedUploads.length
-                ? 'Upload failed for ' + failedUploads.map(function (file) { return file.name; }).join(', ') + '.'
+                ? 'Upload failed for ' + failedUploads.map(function (upload) { return upload.file.name; }).join(', ') + '.'
                 : '';
             Array.prototype.forEach.call(revisions.querySelectorAll('button'), function (button) {
                 button.disabled = disabled;
@@ -620,10 +685,12 @@
             busy = value;
             if (isOpen()) syncButtons();
         }
-        window.cmsInsertMedia = function (markdown) {
-            if (!isOpen() || ta.disabled || !markdown) { return; }
+        window.cmsInsertMedia = function (source, markdown) {
+            if (source !== mediaPicker || !canMutate() || !markdown) return false;
+            mediaPicker = null;
             insertAtCaret(ta, markdown);
             setStatus('Inserted file from media library.');
+            return true;
         };
         function currentMeta() {
             if (!hasMeta || !metaInputs) { return {}; }
@@ -681,6 +748,7 @@
         }
         function fillEditor(payload) {
             ta.value = payload.markdown || '';
+            editorState.adjustInsertions(ta.value);
             setMeta(payload.meta || {});
         }
         function draftNeedsReview() {
@@ -741,7 +809,7 @@
             });
         }
         function renderPreview() {
-            if (!isOpen() || ta.disabled) return;
+            if (!isOpen() || ta.disabled || sessionExpired) return;
             var request = editorState.beginPreview();
             CLIENT.post('preview', { markdown: ta.value }, { signal: request.signal }).then(function (res) {
                 if (isOpen() && editorState.isCurrentPreview(request.generation)) { preview.innerHTML = res.html; }
@@ -893,11 +961,16 @@
             });
         }
 
-        /* load current content */
-        apiGet(key).then(function (res) {
+        function showEditorContent(res) {
             if (!isOpen()) return;
+            cancelInline(inline, false);
             publishedRevision = res.revision || 'missing';
             fillEditor(res.draft || res);
+            if (inlineTransfer) {
+                ta.value = inlineTransfer.markdown;
+                editorState.adjustInsertions(ta.value);
+                markDirty();
+            }
             ta.disabled = false;
             ta.placeholder = '';
             if (metaInputs) {
@@ -907,40 +980,87 @@
             updateDraftState(res.draft || null);
             renderPreview();
             loadRevisions();
-        }).catch(function (err) {
-            setStatus(err.message, true);
-        });
+        }
+        function loadEditorContent() {
+            apiGet(key).then(function (res) {
+                if (!isOpen()) return;
+                if (!inlineTransfer) { showEditorContent(res); return; }
+                if (res.draft || (res.revision || 'missing') !== inlineTransfer.revision) {
+                    closeEditor(panel, true);
+                    inline.status.textContent = 'A saved draft exists or the publication changed. Cancel your inline edit before opening the current Markdown.';
+                    inline.status.classList.add('cms-inline-error');
+                    return;
+                }
+                return inlinePreviewMatches(inlineTransfer.markdown, inlineTransfer.signature).then(function (matches) {
+                    if (!isOpen()) return;
+                    if (!matches && !confirm('Some inline formatting has no Markdown equivalent. Open Markdown with the converted text?')) {
+                        closeEditor(panel, true);
+                        return;
+                    }
+                    showEditorContent(res);
+                });
+            }).catch(function (err) {
+                setStatus(err.message, true);
+            });
+        }
+        panel._syncSession = function (resumed) {
+            syncButtons();
+            if (!resumed) return;
+            setStatus('Editing session restored.');
+            if (ta.disabled) {
+                loadEditorContent();
+            } else {
+                renderPreview();
+                loadRevisions();
+            }
+        };
+        if (!sessionExpired) loadEditorContent();
 
         /* preview (debounced server render) */
         var t = null;
         ta.addEventListener('input', function () {
+            editorState.adjustInsertions(ta.value);
             markDirty();
             clearTimeout(t);
             t = setTimeout(renderPreview, 450);
         });
 
         /* uploads: paste + drag/drop */
-        function uploadFile(file) {
-            if (!file || ta.disabled || !isOpen()) return;
+        function uploadFile(upload) {
+            var file = upload.file;
             pendingUploads += 1;
             syncButtons();
             editorState.enqueueUpload(function () {
                 if (!isOpen()) return;
+                if (sessionExpired) throw new Error('Resume your editing session to retry this upload.');
                 setStatus('Uploading: ' + file.name + '…');
                 var fd = new FormData();
                 fd.append('file', file, file.name);
                 return api('upload', fd, true).then(function (res) {
                     if (!isOpen()) return;
-                    setStatus('Uploaded: ' + res.url);
-                    insertAtCaret(ta, res.markdown);
+                    var offset = upload.insertion.offset;
+                    var moved = offset === null;
+                    if (moved) offset = ta.value.length;
+                    var pad = offset > 0 && ta.value[offset - 1] !== '\n' ? '\n\n' : '';
+                    editorState.releaseInsertion(upload.insertion);
+                    // This upload owns an insertion point, never the current selection.
+                    ta.setRangeText(pad + res.markdown + '\n', offset, offset, 'preserve');
+                    ta.dispatchEvent(new Event('input'));
+                    setStatus(moved ? 'Uploaded and appended: ' + res.url : 'Uploaded: ' + res.url);
                 });
             }).catch(function (err) {
                 if (!isOpen()) return;
-                failedUploads.push(file);
+                failedUploads.push(upload);
                 setStatus(err.message || 'Network error while uploading.', true);
             }).finally(function () {
                 pendingUploads -= 1;
                 if (isOpen()) syncButtons();
+            });
+        }
+        function queueFiles(files, offset = ta.selectionStart) {
+            if (!files || !files.length || ta.disabled || busy || sessionExpired || !isOpen()) return;
+            Array.prototype.forEach.call(files, function (file) {
+                uploadFile({ file: file, insertion: editorState.trackInsertion(offset) });
             });
         }
         retryUploads.addEventListener('click', function () {
@@ -949,6 +1069,7 @@
             files.forEach(uploadFile);
         });
         discardUploads.addEventListener('click', function () {
+            failedUploads.forEach(function (upload) { editorState.releaseInsertion(upload.insertion); });
             failedUploads = [];
             syncButtons();
             setStatus('Failed uploads discarded.');
@@ -957,7 +1078,7 @@
             var files = ev.clipboardData && ev.clipboardData.files;
             if (files && files.length) {
                 ev.preventDefault();
-                Array.prototype.forEach.call(files, uploadFile);
+                queueFiles(files);
             }
         });
         ['dragover', 'dragenter'].forEach(function (evName) {
@@ -974,9 +1095,10 @@
         });
         ta.addEventListener('drop', function (ev) {
             var files = ev.dataTransfer && ev.dataTransfer.files;
-            if (files && files.length) {
-                Array.prototype.forEach.call(files, uploadFile);
-            }
+            if (!files || !files.length) return;
+            var position = typeof document.caretPositionFromPoint === 'function'
+                ? document.caretPositionFromPoint(ev.clientX, ev.clientY) : null;
+            queueFiles(files, position && position.offsetNode === ta ? position.offset : ta.selectionStart);
         });
 
         // Upload a featured image and immediately persist its URL in the post's draft metadata.
@@ -1061,7 +1183,8 @@
 
         draftBtn.addEventListener('click', function () { saveDraft(false); });
         mediaBtn.addEventListener('click', function () {
-            window.open(MEDIA + '?picker=1', 'cms-media', 'width=1100,height=760');
+            mediaPicker = window.open(MEDIA + '?picker=1', '_blank', 'width=1100,height=760');
+            if (!mediaPicker) setStatus('Allow pop-ups to open the media library.', true);
         });
         previewBtn.addEventListener('click', function () { saveDraft(true); });
         publishBtn.addEventListener('click', publishCurrent);
@@ -1130,6 +1253,7 @@
                 actions.appendChild(no); actions.appendChild(ok);
                 box.appendChild(actions);
                 box.appendChild(status);
+                box.appendChild(sessionRecovery());
                 modal.appendChild(box);
                 modal.setAttribute('aria-labelledby', modalTitle.id);
                 modal.addEventListener('click', function (ev) { if (ev.target === modal) closeModal(); });

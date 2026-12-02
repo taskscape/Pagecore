@@ -10,8 +10,8 @@ final class PagecoreTemplateDiscovery {
         $cachedEntries = isset($cache['entries']) && is_array($cache['entries']) ? $cache['entries'] : array();
 
         foreach ($roots as $relativeRoot) {
-            $scanRoot = PagecorePathPolicy::resolveWithin($siteRoot, $relativeRoot === '' ? '.' : $relativeRoot, true);
-            if ($scanRoot === null || (!is_dir($scanRoot) && !is_file($scanRoot))) { $diagnostics[] = 'unreadable template root: ' . $relativeRoot; continue; }
+            $scanRoot = $relativeRoot === '' ? realpath($siteRoot) : PagecorePathPolicy::resolveWithin($siteRoot, $relativeRoot, true);
+            if (!$scanRoot || (!is_dir($scanRoot) && !is_file($scanRoot))) { $diagnostics[] = 'unreadable template root: ' . $relativeRoot; continue; }
             if (is_file($scanRoot)) {
                 if (strtolower(pathinfo($scanRoot, PATHINFO_EXTENSION)) !== 'php') { continue; }
                 $stack = array(dirname($scanRoot));

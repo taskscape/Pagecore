@@ -83,7 +83,8 @@ if ($opt['help'] === '1' || ($opt['sql'] === '' && $opt['self-test-html'] !== '1
         . "  --allow-empty=0|1      permit an import that selects no posts or pages\n"
         . "  --max-memory-mb=N      importer PHP memory limit (default 256)\n"
         . "  --max-statement-bytes=N maximum accepted SQL INSERT statement (default 16777216)\n"
-        . "  --self-test-html       run the HTML allowlist regression and exit\n");
+        . "  --self-test-html       run the HTML allowlist regression and exit\n\n"
+        . "Password-protected posts and pages are skipped.\n");
     exit($opt['help'] === '1' ? 0 : 1);
 }
 
@@ -215,14 +216,6 @@ function promote_import_roots(array $pairs, $force, $token) {
         throw $error;
     }
     foreach ($backups as $backup) { remove_import_tree($backup); }
-}
-
-/**
- * Keep migration-provided upload paths relative so imported content cannot
- * escape either upload root through traversal, absolute paths, or backslashes.
- */
-function safe_upload_rel_path($path) {
-    return PagecoreWordPressImportPolicy::uploadRelativePath($path);
 }
 
 /** Confirm a resolved filesystem path remains inside its configured root. */
@@ -358,7 +351,7 @@ function wp_unserialize_option($value) {
     return PagecoreWordPressImportPolicy::decodeSerializedOption($value);
 }
 
-/* ---- attachments: attach_id => uploads-relative path ---- */
+/* ---- attachments: attach_id => filesystem-relative upload path ---- */
 $attachPath = array(); // id => '2019/02/foo.jpg'
 foreach ($postRows as $r) {
     $f = sql_fields($r);
@@ -366,11 +359,13 @@ foreach ($postRows as $r) {
     if (sql_val($f[20]) !== 'attachment') { continue; }
     $id = sql_val($f[0]);
     if (isset($meta[$id]['_wp_attached_file'])) {
-        $attachPath[$id] = ltrim($meta[$id]['_wp_attached_file'], '/');
+        $attachPath[$id] = PagecoreWordPressImportPolicy::validateUploadRelativePath(ltrim($meta[$id]['_wp_attached_file'], '/'));
     } else {
         // fall back to guid
         $guid = sql_val($f[18]);
-        if (preg_match('~/wp-content/uploads/(.+)$~', $guid, $mm)) { $attachPath[$id] = $mm[1]; }
+        if (preg_match('~/wp-content/uploads/(.+)$~', $guid, $mm)) {
+            $attachPath[$id] = PagecoreWordPressImportPolicy::uploadRelativePath($mm[1]);
+        }
     }
 }
 say('Attachments indexed: ' . count($attachPath));
@@ -447,7 +442,7 @@ $unsafeUploadRefs = 0;
 $categoriesUsed = array();    // slug => name
 $pagesForSearch = array();    // url => [title, 'Page', region]
 $menuObjects = array();       // WordPress object ID => published title and Pagecore route
-$counts = array('post' => 0, 'page' => 0, 'staged_page' => 0, 'skipped_status' => 0, 'skipped_empty_slug' => 0);
+$counts = array('post' => 0, 'page' => 0, 'staged_page' => 0, 'skipped_status' => 0, 'skipped_protected' => 0, 'skipped_empty_slug' => 0);
 $slugSeen = array();
 
 function unique_slug($slug, &$seen) {
@@ -463,6 +458,9 @@ foreach ($postRows as $r) {
     if ($type !== 'post' && $type !== 'page') { continue; }
     $status = sql_val($f[7]);
     if (!isset($statusSet[$status])) { $counts['skipped_status']++; continue; }
+    // Pagecore has no WordPress-style reader password gate. Skip protected
+    // content before reading its body, collecting assets, or generating routes.
+    if ((string) sql_val($f[10]) !== '') { $counts['skipped_protected']++; continue; }
 
     $id      = sql_val($f[0]);
     $date    = substr(sql_val($f[2]), 0, 10);
@@ -482,7 +480,7 @@ foreach ($postRows as $r) {
     // collect referenced uploads from the converted markdown
     if (preg_match_all('~' . preg_quote($UPLOADS_URL, '~') . '/([^\s"\'<>()\]]+)~', $bodyMd, $mm)) {
         foreach ($mm[1] as $rp) {
-            $safePath = safe_upload_rel_path($rp);
+            $safePath = PagecoreWordPressImportPolicy::uploadRelativePath($rp);
             if ($safePath === null) { $unsafeUploadRefs++; continue; }
             $referencedUploads[$safePath] = true;
         }
@@ -492,8 +490,8 @@ foreach ($postRows as $r) {
     $image = '';
     if (isset($meta[$id]['_thumbnail_id'])) {
         $tid = $meta[$id]['_thumbnail_id'];
-        if (isset($attachPath[$tid])) {
-            $safePath = safe_upload_rel_path($attachPath[$tid]);
+        if (array_key_exists($tid, $attachPath)) {
+            $safePath = $attachPath[$tid];
             if ($safePath === null) {
                 $unsafeUploadRefs++;
             } else {
@@ -564,6 +562,7 @@ foreach ($postRows as $r) {
 
 say(sprintf('Wrote %d posts (%d tagged), %d public pages, staged %d non-public pages for review (skipped %d by status).',
     $counts['post'], isset($counts['tagged']) ? $counts['tagged'] : 0, $counts['page'], $counts['staged_page'], $counts['skipped_status']));
+if ($counts['skipped_protected'] > 0) { say('Skipped ' . $counts['skipped_protected'] . ' password-protected posts and pages.'); }
 if ($counts['post'] + $counts['page'] + $counts['staged_page'] === 0 && $opt['allow-empty'] !== '1') {
     throw new RuntimeException('the import selected no posts or pages; check the SQL dump, table prefix and status filter, or use --allow-empty=1 to confirm an empty import');
 }
@@ -595,7 +594,7 @@ if ($COPY) {
     $copied = 0; $missing = 0; $rejected = $unsafeUploadRefs;
     foreach (array_keys($referencedUploads) as $rp) {
         // Revalidate at the I/O boundary so every filesystem operation uses a contained relative path.
-        $safePath = safe_upload_rel_path($rp);
+        $safePath = PagecoreWordPressImportPolicy::validateUploadRelativePath($rp);
         if ($safePath === null) { $rejected++; continue; }
         $src = $sourceRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $safePath);
         $srcReal = realpath($src);
@@ -606,7 +605,7 @@ if ($COPY) {
         ensure_dir(dirname($dst));
         $destinationDir = realpath(dirname($dst));
         // Reject destination symlinks and escaped parent directories before an overwrite can occur.
-        if ($destinationDir === false || !path_is_within($destinationDir, $destinationRoot) || is_link($dst)) {
+        if ($destinationDir === false || !PagecorePathPolicy::isWithin($destinationDir, $destinationRoot) || is_link($dst)) {
             $rejected++;
             continue;
         }

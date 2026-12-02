@@ -34,6 +34,15 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: npx playwright install chromium
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Verify the Windows Deployer and run activation regressions
+        run: |
+          dotnet build tools/PagecoreDeployer/PagecoreDeployer.csproj -c Release
+          dotnet run --project tests/PagecoreDeployer.Tests -c Release --artifacts-path test-results/deployer
+
       - name: Run complete test suite
         shell: powershell
         run: |

@@ -9,6 +9,7 @@ if (($argv[1] ?? '') === 'fixture-request') {
     $_SESSION = array('cms_auth' => true, 'cms_csrf' => 'fixture-token');
     $GLOBALS['PAGECORE_WRITE_FAILURES'] = $request['write_failures'];
     register_shutdown_function(function () { fwrite(STDOUT, "\n" . http_response_code()); });
+    if (isset($argv[3])) { file_put_contents($argv[3], 'ready'); }
     require dirname(__DIR__) . '/cms/api.php';
     exit;
 }
@@ -48,13 +49,14 @@ function finish_operation_child(array $worker) {
     return array($output, $errors);
 }
 
-function start_operation_request($configFile, $action, array $parameters, $method = 'POST', array $writeFailures = array()) {
+function start_operation_request($configFile, $action, array $parameters, $method = 'POST', array $writeFailures = array(), $marker = null) {
     $input = json_encode(array(
         'action' => $action, 'method' => $method, 'write_failures' => $writeFailures,
         'query' => $method === 'GET' ? $parameters : array(),
         'body' => $method === 'POST' ? $parameters : array(),
     ), JSON_THROW_ON_ERROR);
-    return start_operation_child('fixture-request', array($configFile), $input);
+    $args = $marker === null ? array($configFile) : array($configFile, $marker);
+    return start_operation_child('fixture-request', $args, $input);
 }
 
 function finish_operation_request(array $worker) {
@@ -227,6 +229,81 @@ list($status, $impact) = request_operation($configFile, 'media-impact', array('r
 check_operation($status === 200 && array_column($impact['references'], 'type') === array('revision'),
     'A reference in a restorable revision must still block deletion.');
 if ($backup !== false) { unlink($backup); }
+
+// Independent requests must serialize the reference scan, save and asset deletion.
+foreach (array('publish', 'save-draft') as $action) {
+    $raceRel = 'race-' . $action . '.png';
+    $raceFile = $root . '/uploads/' . $raceRel;
+    copy($image, $raceFile);
+    $body = '![Race](' . cms_media_url($raceRel) . ')';
+    $region = 'home/race-' . $action;
+    $saveRequest = array('key' => $region, 'revision' => 'missing', 'markdown' => $body);
+    $deleteRequest = array('rel' => $raceRel, 'revision' => hash_file('sha256', $raceFile));
+    [$saveWorker, $deleteWorker] = cms_with_resource_lock('generated-indexes', function () use (
+        $root, $configFile, $action, $saveRequest, $deleteRequest
+    ) {
+        $saveReady = $root . '/save-' . $action;
+        $deleteReady = $root . '/delete-' . $action;
+        $save = start_operation_request($configFile, $action, $saveRequest, 'POST', array(), $saveReady);
+        $delete = start_operation_request($configFile, 'delete-media', $deleteRequest, 'POST', array(), $deleteReady);
+        $deadline = microtime(true) + 10;
+        while ((!is_file($saveReady) || !is_file($deleteReady)) && microtime(true) < $deadline) {
+            usleep(10000);
+            clearstatcache();
+        }
+        check_operation(is_file($saveReady) && is_file($deleteReady), 'Both requests must reach the media transaction.');
+        return array($save, $delete);
+    });
+    [$saveStatus] = finish_operation_request($saveWorker);
+    [$deleteStatus] = finish_operation_request($deleteWorker);
+    $savedPath = $action === 'publish' ? cms_region_path($region, true) : cms_draft_path('region', $region, true);
+    check_operation(($saveStatus === 200 && $deleteStatus === 409 && is_file($raceFile) && is_file($savedPath))
+        || ($saveStatus === 409 && $deleteStatus === 200 && !is_file($raceFile) && !$savedPath),
+        $action . ' racing a media delete must either preserve the asset or leave the requested Markdown unsaved.');
+}
+
+$removed = 'removed.png';
+copy($image, $root . '/uploads/' . $removed);
+[$status] = request_operation($configFile, 'delete-media', array(
+    'rel' => $removed, 'revision' => hash_file('sha256', $root . '/uploads/' . $removed),
+));
+check_operation($status === 200, 'The fixture must delete the selected media before saving.');
+[$status] = request_operation($configFile, 'save-post-meta', array(
+    'slug' => 'example', 'revision' => hash_file('sha256', $postPath),
+    'image' => cms_absolute_url(cms_media_url($removed)),
+));
+check_operation($status === 409 && file_get_contents($postPath) === $postData,
+    'A post metadata edit must reject the absolute URL of a removed managed image without changing the post.');
+[$status] = request_operation($configFile, 'create-region', array(
+    'key' => 'home/removed-media', 'revision' => 'missing', 'markdown' => '![Removed](/sample-site/working-uploads/removed.png)',
+));
+check_operation($status === 409 && cms_region_path('home/removed-media', true) === null,
+    'Region creation must reject a new missing reference using the configured legacy uploads URL.');
+if (DIRECTORY_SEPARATOR === '\\') {
+    $alias = '![Cover](' . cms_media_url(strtoupper($rel)) . ')';
+    [$status] = request_operation($configFile, 'publish', array(
+        'key' => 'home/hero', 'revision' => hash_file('sha256', $pagePath), 'markdown' => $alias,
+    ));
+    check_operation($status === 200, 'A managed asset must be usable by its alternate casing on Windows.');
+    [$status] = request_operation($configFile, 'delete-media', array('rel' => $rel, 'revision' => hash_file('sha256', $image)));
+    check_operation($status === 409 && is_file($image), 'An alternate-case content reference must protect its asset from deletion.');
+}
+$broken = '![Existing missing asset](' . cms_media_url($removed) . ')';
+file_put_contents($pagePath, $broken);
+[$status] = request_operation($configFile, 'publish', array(
+    'key' => 'home/hero', 'revision' => hash('sha256', $broken), 'markdown' => $broken . "\n\nUnrelated edit",
+));
+check_operation($status === 200, 'A pre-existing broken reference must not prevent unrelated content edits.');
+
+$rootTemplate = $root . '/template.php';
+file_put_contents($rootTemplate, '<div data-cms-key="discovery/template-only"></div>');
+$defaultConfig = $GLOBALS['CMS_CONFIG'];
+unset($defaultConfig['template_roots']);
+$defaultConfigFile = $root . '/configuration-defaults.php';
+file_put_contents($defaultConfigFile, '<?php return ' . var_export($defaultConfig, true) . ';');
+[$status, $inventory] = request_operation($defaultConfigFile, 'content-inventory', array(), 'GET');
+check_operation($status === 200 && in_array('discovery/template-only', array_column($inventory['inventory']['missing'] ?? array(), 'key'), true),
+    'With template_roots omitted the content inventory must report template-only regions.');
 
 $healthyConfig = $GLOBALS['CMS_CONFIG'];
 $damagedPost = $content . '/posts/damaged.md';

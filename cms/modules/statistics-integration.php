@@ -14,6 +14,13 @@ function cms_statistics_tracker(string $kind, string $key, string $title, string
         || PagecoreStatistics::sidecar($kind, $key) === null) {
         return '';
     }
+    // Capture the pre-upgrade signer when the first tracked page is served.
+    // A storage failure can disable counting for this response without taking down the page.
+    try { cms_statistics_signing_keys(time()); }
+    catch (Throwable $error) {
+        error_log('Pagecore statistics signing keys unavailable: ' . $error->getMessage());
+        return '';
+    }
 
     $secret = $_SESSION['cms_statistics_secret'] ??= bin2hex(random_bytes(32));
     $payload = base64_encode(json_encode(array(
@@ -60,6 +67,43 @@ function cms_statistics_path(string $relative): string {
         throw new RuntimeException('Invalid statistics storage path.');
     }
     return $file;
+}
+
+function cms_statistics_read_signing_keys(string $file): ?array {
+    if (!file_exists($file)) { return null; }
+    $raw = is_file($file) ? @file_get_contents($file) : false;
+    $keys = $raw === false ? null : json_decode($raw, true);
+    if (!is_array($keys) || !is_string($keys['key'] ?? null) || !preg_match('~\A[a-f0-9]{64}\z~', $keys['key'])
+        || !array_key_exists('legacy', $keys) || ($keys['legacy'] !== null && !is_string($keys['legacy']))
+        || !is_int($keys['legacy_until'] ?? null)) {
+        throw new RuntimeException('Could not read the statistics signing keys.');
+    }
+    return $keys;
+}
+
+/** Provision one site-wide key and retain the old verifier while legacy cookies expire. */
+function cms_statistics_signing_keys(int $now): array {
+    $file = cms_statistics_path('.state/statistics-keys.json');
+    try { $keys = cms_statistics_read_signing_keys($file); }
+    catch (RuntimeException $error) { $keys = null; } // A writer may be replacing the file.
+    if ($keys !== null && ($keys['legacy'] === null || $now < $keys['legacy_until'])) { return $keys; }
+
+    return cms_with_resource_lock('statistics-keys', static function () use ($file, $now): array {
+        clearstatcache(true, $file);
+        $keys = cms_statistics_read_signing_keys($file);
+        if ($keys === null) {
+            $keys = array('key' => bin2hex(random_bytes(32)), 'legacy' => cms_cfg('password_hash'),
+                'legacy_until' => $now + PagecoreStatistics::COOKIE_LIFETIME);
+        } elseif ($keys['legacy'] === null || $now < $keys['legacy_until']) {
+            return $keys;
+        } else {
+            $keys['legacy'] = null;
+        }
+        if (!cms_atomic_write($file, json_encode($keys, JSON_THROW_ON_ERROR) . "\n", 0600)) {
+            throw new RuntimeException('Could not store the statistics signing keys.');
+        }
+        return $keys;
+    });
 }
 
 function cms_statistics_check_rate(string $source, int $minute): bool {

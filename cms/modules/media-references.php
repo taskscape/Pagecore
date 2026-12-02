@@ -9,11 +9,15 @@ final class PagecoreMediaReferences {
         return $parser->mediaDestinations((string) $markdown);
     }
 
-    public static function matches($markdown, array $urls) {
+    public static function urls($markdown): array {
         $content = PagecoreFrontMatter::parse($markdown);
         $destinations = self::destinations($content['body']);
         if (!empty($content['meta']['image'])) { $destinations[] = $content['meta']['image']; }
-        return (bool) array_intersect(array_map(self::identity(...), $destinations),
+        return $destinations;
+    }
+
+    public static function matches($markdown, array $urls) {
+        return (bool) array_intersect(array_map(self::identity(...), self::urls($markdown)),
             array_map(self::identity(...), array_filter($urls, 'strlen')));
     }
 

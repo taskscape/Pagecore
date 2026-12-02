@@ -45,12 +45,16 @@ final class PagecoreStatistics {
 
     // The first day travels with the signed site-wide reader ID. Each content
     // file can classify a reader even if the first read was on another page.
-    public static function identity(string $cookie, string $day, string $secret): array {
+    public static function identity(string $cookie, string $day, string $secret, ?string $legacy = null): array {
         $parts = explode('.', $cookie);
         if (count($parts) === 3 && preg_match('~\A[a-f0-9]{32}\z~', $parts[0]) === 1
-            && self::validDay($parts[1]) && $parts[1] <= $day
-            && hash_equals(hash_hmac('sha256', 'reader:' . $parts[0] . '.' . $parts[1], $secret), $parts[2])) {
-            return array($cookie, hash('sha256', $parts[0]), $parts[1]);
+            && self::validDay($parts[1]) && $parts[1] <= $day) {
+            $value = $parts[0] . '.' . $parts[1];
+            $signature = hash_hmac('sha256', 'reader:' . $value, $secret);
+            if (hash_equals($signature, $parts[2])
+                || ($legacy !== null && hash_equals(hash_hmac('sha256', 'reader:' . $value, $legacy), $parts[2]))) {
+                return array($value . '.' . $signature, hash('sha256', $parts[0]), $parts[1]);
+            }
         }
         $id = bin2hex(random_bytes(16));
         $value = $id . '.' . $day;

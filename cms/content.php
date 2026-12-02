@@ -489,10 +489,12 @@ function cms_content_posts_url($page, $query, $category) {
       }
       postModal.hidden = true;
       postForm.reset();
+      createPost.disabled = false;
       setStatus(postStatus, '');
     }
 
     function openPostModal(ev) {
+      if (postDialogController) return;
       postModal.hidden = false;
       postDialogController = window.PagecoreDialog.activate(postModal, {
         opener: ev && ev.currentTarget,
@@ -508,17 +510,20 @@ function cms_content_posts_url($page, $query, $category) {
     });
     postForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
+      var dialog = postDialogController;
+      if (!dialog || createPost.disabled) return;
       var title = postTitle.value.trim();
       if (!title) { postTitle.focus(); return; }
       createPost.disabled = true;
-      setStatus(postStatus, 'Creating...');
-      post('create-post', { title: title, category: postCategory.value })
+      setStatus(postStatus, 'Creating… The request may finish if you close this dialog.');
+      client.post('create-post', { title: title, category: postCategory.value }, { redirectOnExpired: false })
         .then(function (res) {
           // The destination post page loads the standard editor and opens it through this hash.
-          location.href = res.url + '#cms-edit';
+          if (dialog === postDialogController) location.href = res.url + '#cms-edit';
         })
         .catch(function (err) {
-          setStatus(postStatus, err.message, true);
+          if (dialog !== postDialogController) return;
+          setStatus(postStatus, err.status === 401 ? 'Your session expired. Sign in again before creating a post.' : err.message, true);
           createPost.disabled = false;
         });
     });

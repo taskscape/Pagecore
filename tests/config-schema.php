@@ -43,6 +43,34 @@ foreach ($cases as $name => $case) {
     check_schema(strpos(implode('; ', $errors), $case[3]) !== false, $name . ' was not rejected.');
 }
 
+$malformed = array(
+    'session_name' => array('PAGECORE'),
+    'password_hash' => array('hash'),
+    'post_url' => array('/posts/{slug}/'),
+    'site_url' => array('https://example.test'),
+    'allowed_ext' => array(array('png'), 'JPEG'),
+    'template_roots' => array(array('templates')),
+    'static_media_references' => array(array('/logo.png')),
+    'sitemap_extra_routes' => array(array('/about/')),
+    'categories' => array('news' => array('title' => 'News', 'path' => '/news/')),
+);
+set_error_handler(static function (int $severity, string $message): never {
+    throw new ErrorException($message, 0, $severity);
+});
+try {
+    list(, $errors) = cms_validate_config(array_replace($production, $malformed), true);
+} finally {
+    restore_error_handler();
+}
+foreach (array_keys($malformed) as $key) {
+    check_schema(str_contains(implode(' ', $errors), $key . ' '), 'Malformed ' . $key . ' requires an actionable validation error.');
+}
+
+$defaultTemplates = $sample;
+unset($defaultTemplates['template_roots']);
+list($normalized, $errors) = cms_validate_config($defaultTemplates, false);
+check_schema($errors === array() && $normalized['template_roots'] === array(''), 'An omitted template_roots key must use the site root.');
+
 $engine = file_get_contents(dirname(__DIR__) . '/cms/engine.php');
 $schemaLoad = strpos($engine, "require_once __DIR__ . '/config-schema.php'");
 check_schema($schemaLoad < strpos($engine, 'PagecoreSessionContext::start'), 'Schema validation must run before session startup.');

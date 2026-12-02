@@ -27,6 +27,15 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          coverage: none
+
+      - name: Lint the release source on minimum supported PHP
+        shell: pwsh
+        run: ./scripts/Test-PhpLint.ps1
+
       - name: Build the release archive
         id: build
         shell: pwsh

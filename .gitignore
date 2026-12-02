@@ -29,6 +29,7 @@ sample-site/sitemap.xml
 /content/posts/*.readers.jsonl*
 /content/pages/**/.readers.jsonl*
 /content/.state/statistics-rate.json*
+/content/.state/statistics-keys.json*
 
 php
 zagozda

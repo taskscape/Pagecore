@@ -277,6 +277,9 @@
 .cms-panel-region .cms-revisions { flex: 0 0 auto; }
 .cms-draft-state { grid-area: state; padding: 10px 12px; border-color: #e2e2de; border-radius: 8px; background: #fff; color: #686863; }
 .cms-draft-review, .cms-upload-failures { margin-top: 8px; }
+.cms-session-recovery:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cms-draft-state .cms-session-recovery, .cms-modal-box .cms-session-recovery { margin-block: 8px; }
+.cms-session-recovery a { text-decoration: underline; }
 .cms-draft-review pre { max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cms-draft-review summary { cursor: pointer; }
 .cms-upload-failures button + button { margin-left: 6px; }

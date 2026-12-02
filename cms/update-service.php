@@ -42,6 +42,8 @@ function cms_update_installer() {
         'user_agent' => cms_update_user_agent(),
         'proxy' => (string) cms_cfg('update_proxy', ''),
         'ca_bundle' => (string) cms_cfg('update_ca_bundle', ''),
+        'php_cli' => cms_cfg('update_php_cli', ''),
+        'config_file' => defined('CMS_CONFIG_FILE') ? CMS_CONFIG_FILE : ($GLOBALS['cmsConfigFile'] ?? ''),
     ));
 }
 
@@ -63,7 +65,7 @@ function cms_update_state() {
  * any egress, so neither a busy admin nor a leaked cron key can amplify
  * requests to the update host.
  */
-function cms_update_check($force = false, $now = null) {
+function cms_update_check($force = false, $now = null, ?PagecoreUpdateTransport $transport = null) {
     $now = $now === null ? time() : (int) $now;
     $directory = cms_update_state_dir();
     $state = PagecoreUpdateState::read($directory);
@@ -72,16 +74,55 @@ function cms_update_check($force = false, $now = null) {
         $state['reason'] = 'Updates are switched off for this instance.';
         return $state;
     }
-    if (PagecoreUpdateState::throttled($state, (int) cms_cfg('update_cron_min_interval_seconds', 300), $now)) {
-        $state['throttled'] = true;
-        return $state;
+    $lock = PagecoreUpdateState::lockCheck($directory, $busy);
+    if ($lock === null) {
+        return $busy ? array_replace(PagecoreUpdateState::read($directory), array('throttled' => true))
+            : cms_update_check_state_error($state);
     }
-    if (!$force && !PagecoreUpdateState::isStale($state, (int) cms_cfg('update_check_ttl_seconds', 21600), $now)) {
-        return $state;
-    }
+    try {
+        $reserved = false;
+        $throttled = false;
+        $state = PagecoreUpdateState::change($directory, static function ($current) use ($force, $now, &$reserved, &$throttled) {
+            $throttled = PagecoreUpdateState::throttled($current, (int) cms_cfg('update_cron_min_interval_seconds', 300), $now);
+            if ($throttled || (!$force && !PagecoreUpdateState::isStale($current, (int) cms_cfg('update_check_ttl_seconds', 21600), $now))) {
+                return null;
+            }
+            $reserved = true;
+            $current['last_attempt_at'] = $now;
+            return $current;
+        });
+        if ($state === null) { return cms_update_check_state_error(PagecoreUpdateState::read($directory)); }
+        if ($throttled) { return array_replace($state, array('throttled' => true)); }
+        if (!$reserved) { return $state; }
 
-    $state['last_attempt_at'] = $now;
-    $transport = new PagecoreUpdateTransport(array(
+        $checked = cms_update_fetch($state, $now, $transport);
+        $completed = PagecoreUpdateState::change($directory, static function ($current) use ($checked) {
+            if ($current['last_attempt_at'] !== $checked['last_attempt_at']) { return null; }
+            if (is_array($checked['latest']) && $checked['error'] === null) {
+                // Decide against the build on disk after any overlapping apply.
+                $installed = PagecoreUpdatePolicy::readInstalledBuild(rtrim((string) cms_cfg('site_root'), '/\\') . '/cms')
+                    ?? cms_build_identity();
+                $outcome = PagecoreUpdatePolicy::decide($installed, $checked['latest'], cms_update_environment(false));
+                $checked['decision'] = $outcome['decision'];
+                $checked['reason'] = $outcome['reason'];
+            }
+            return array_replace($current, array_intersect_key($checked, array_flip(array(
+                'checked_at', 'http_status', 'etag', 'decision', 'reason', 'latest', 'error',
+            ))));
+        });
+        return $completed ?? cms_update_check_state_error($state);
+    } finally {
+        PagecoreUpdateState::unlock($lock);
+    }
+}
+
+function cms_update_check_state_error(array $state) {
+    $message = 'Could not save update status in the private state directory.';
+    return array_replace($state, array('decision' => 'error', 'reason' => $message, 'error' => $message));
+}
+
+function cms_update_fetch(array $state, $now, ?PagecoreUpdateTransport $transport) {
+    $transport ??= new PagecoreUpdateTransport(array(
         'allowed_hosts' => cms_update_allowed_hosts(),
         'timeout' => (int) cms_cfg('update_http_timeout_seconds', 20),
         'max_bytes' => 65536,
@@ -118,12 +159,6 @@ function cms_update_check($force = false, $now = null) {
         }
     }
 
-    if (is_array($state['latest']) && $state['error'] === null) {
-        $outcome = PagecoreUpdatePolicy::decide(cms_build_identity(), $state['latest'], cms_update_environment(false));
-        $state['decision'] = $outcome['decision'];
-        $state['reason'] = $outcome['reason'];
-    }
-    PagecoreUpdateState::write($directory, $state);
     return $state;
 }
 
@@ -180,23 +215,27 @@ function cms_update_run($unattended, $force = true) {
 /** Persist the outcome so the admin page can report it after the swap. */
 function cms_update_record(PagecoreUpdateOutcome $result, $unattended) {
     $directory = cms_update_state_dir();
-    $state = PagecoreUpdateState::read($directory);
-    $state['last_apply'] = array(
-        'at' => time(),
-        'from' => $result->from,
-        'to' => $result->to,
-        'result' => $result->ok ? 'success' : 'failed',
-        'stage' => $result->stage,
-        'unattended' => (bool) $unattended,
-        'message' => $result->message,
-    );
-    if ($result->ok) {
-        // The stamp the notice compares against has changed on disk.
-        $state['decision'] = 'up_to_date';
-        $state['reason'] = 'This instance runs the published build.';
-        $state['checked_at'] = 0;
+    $saved = PagecoreUpdateState::change($directory, static function ($state) use ($result, $unattended) {
+        $state['last_apply'] = array(
+            'at' => time(),
+            'from' => $result->from,
+            'to' => $result->to,
+            'result' => $result->ok ? 'success' : 'failed',
+            'stage' => $result->stage,
+            'unattended' => (bool) $unattended,
+            'message' => $result->message,
+        );
+        if ($result->ok) {
+            // The stamp the notice compares against has changed on disk.
+            $state['decision'] = 'up_to_date';
+            $state['reason'] = 'This instance runs the published build.';
+            $state['checked_at'] = 0;
+        }
+        return $state;
+    });
+    if ($saved === null) {
+        error_log('PageCore could not save the update outcome in the private state directory.');
     }
-    PagecoreUpdateState::write($directory, $state);
 }
 
 /** Everything the update page renders, gathered in one pass. */
@@ -205,6 +244,7 @@ function cms_update_overview() {
     $state = cms_update_state();
     $installer = cms_update_installer();
     $latest = is_array($state['latest']) ? $state['latest'] : null;
+    $checks = $installer->preflight($latest);
     $outcome = $latest === null
         ? array('decision' => $state['decision'], 'reason' => $state['reason'])
         : PagecoreUpdatePolicy::decide($installed, $latest, cms_update_environment(false));
@@ -219,8 +259,8 @@ function cms_update_overview() {
         'checked_at' => (int) $state['checked_at'],
         'error' => $state['error'],
         'last_apply' => $state['last_apply'],
-        'checks' => $installer->preflight($latest),
-        'can_apply' => (bool) cms_cfg('update_apply', false) && $installer->preflightPassed($installer->preflight($latest)),
+        'checks' => $checks,
+        'can_apply' => $installer->preflightPassed($checks),
         'snapshots' => $installer->snapshots(),
         'changes' => $latest === null ? null : cms_update_change_summary(),
     );

@@ -44,6 +44,8 @@ $base = array(
 cron_check(cms_update_config_errors($base) === array(), 'A valid update configuration reported errors.');
 cron_check(cms_update_config_errors(array_merge($base, array('update_ca_bundle' => '/etc/ssl/certs/ca-certificates.crt'))) === array(), 'An absolute CA bundle path failed validation.');
 cron_check(cms_update_config_errors(array_merge($base, array('update_ca_bundle' => 'certs/ca.crt'))) !== array(), 'A relative CA bundle path passed validation.');
+cron_check(cms_update_config_errors(array_merge($base, array('update_php_cli' => '/opt/php83/bin/php'))) === array(), 'An absolute PHP CLI path failed validation.');
+cron_check(cms_update_config_errors(array_merge($base, array('update_php_cli' => 'php'))) !== array(), 'A relative PHP CLI path passed validation.');
 cron_check(cms_update_config_errors(array_merge($base, array('update_cron_key' => 'tooshort'))) !== array(), 'A short cron key passed validation.');
 cron_check(cms_update_config_errors(array_merge($base, array('update_cron_key' => $key . $key))) === array(), 'A strong cron key failed validation.');
 cron_check(cms_update_config_errors(array_merge($base, array('update_channel' => 'nightly'))) !== array(), 'An unknown channel passed validation.');
@@ -139,7 +141,36 @@ PagecoreUpdateState::write($state, array_merge($freshFeed, array('error' => 'Fee
 $result = cms_update_run(false);
 cron_check($result['status'] === 'throttled' && $result['retry_after'] > 0, 'Manual apply reused a feed after a failed check.');
 
-foreach (array('update-status.json', 'update.lock', 'maintenance.json') as $file) { @unlink($state . '/' . $file); }
+/* --------------------------------------- a check is reserved before egress */
+$updateConfig['update_allowed_hosts'] = array('github.com');
+$updateConfig['update_manifest_url'] = 'https://github.com/taskscape/Pagecore/latest.json';
+PagecoreUpdateState::write($state, PagecoreUpdateState::blank());
+$feed = array_replace($freshFeed['latest'], array(
+    'schema' => 1,
+    'archive_sha256' => str_repeat('c', 64),
+    'commit_time' => gmdate('Y-m-d\TH:i:s\Z', $now),
+));
+$requests = 0;
+$transport = new PagecoreUpdateTransport(array(
+    'allowed_hosts' => array('github.com'),
+    'fetcher' => function () use (&$requests, &$transport, $state, $now, $feed) {
+        $requests++;
+        if ($requests > 1) { return array('status' => 500, 'headers' => array(), 'body' => ''); }
+        cron_check(PagecoreUpdateState::read($state)['last_attempt_at'] === $now, 'The manifest request started before the throttle was persisted.');
+        $overlap = cms_update_check(true, $now + 301, $transport);
+        cron_check(!empty($overlap['throttled']), 'A check overlapping a slow request attempted a second fetch after the minimum interval.');
+        cms_update_record(new PagecoreUpdateOutcome(true, 'applied', 'Applied while checking.', 'finalize', '2.49.0', '2.50.1'), false);
+        $body = json_encode($feed);
+        return array('status' => 200, 'headers' => array(), 'body' => $body, 'bytes' => strlen($body));
+    },
+));
+$result = cms_update_check(true, $now, $transport);
+$recorded = PagecoreUpdateState::read($state);
+cron_check($requests === 1 && ($result['latest']['commit'] ?? null) === $feed['commit'], 'The sole in-flight check did not publish its feed.');
+cron_check(($recorded['last_apply']['message'] ?? null) === 'Applied while checking.', 'The feed result erased an intervening apply outcome.');
+cron_check($recorded['last_attempt_at'] === $now, 'The overlapping check modified the attempt timestamp.');
+
+foreach (array('update-status.json', 'update-status.lock', 'update-check.lock', 'update.lock', 'maintenance.json') as $file) { @unlink($state . '/' . $file); }
 @rmdir($state);
 
 if ($failures) { fwrite(STDERR, implode(PHP_EOL, $failures) . PHP_EOL); exit(1); }

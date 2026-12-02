@@ -3,6 +3,23 @@ require __DIR__ . '/engine.php';
 require __DIR__ . '/auth.php';
 require __DIR__ . '/admin-view.php';
 
+// A signed-in editor can renew its CSRF token without reloading unsaved work.
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['session'] ?? null) === '1') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: private, no-store');
+    header('Cross-Origin-Resource-Policy: same-origin');
+    if (!cms_login_request_same_origin()) {
+        http_response_code(403);
+        echo '{"ok":false,"error":"The editing session is available only on this site."}';
+    } elseif (!cms_is_logged_in() || cms_csrf_token() === '') {
+        http_response_code(401);
+        echo '{"ok":false,"error":"Sign in before resuming editing."}';
+    } else {
+        echo PagecoreJsonPolicy::encodeStrict(array('ok' => true, 'token' => cms_csrf_token()));
+    }
+    exit;
+}
+
 $next = cms_safe_redirect_target(isset($_GET['next']) ? $_GET['next'] : cms_site_url());
 $error = '';
 

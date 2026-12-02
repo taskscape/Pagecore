@@ -189,9 +189,23 @@ function cms_expected_draft_path($kind, $id, $publishedRevision = null) {
     return $path;
 }
 
-/** Hold the shared index lock across the source and artifact writes, including rollback. */
-function cms_run_indexed_mutation($path, callable $write, $backupKey = null, $draftPath = null) {
-    cms_with_resource_lock('generated-indexes', function () use ($path, $write, $backupKey, $draftPath) {
+/** Called under the same lock as deletion so a checked asset survives the write. */
+function cms_require_new_media(string $before, string $after): void {
+    if ($before === $after) { return; }
+    $added = array_diff_key(cms_managed_media_paths(PagecoreMediaReferences::urls($after)),
+        cms_managed_media_paths(PagecoreMediaReferences::urls($before)));
+    foreach ($added as $rel) {
+        $path = cms_media_path($rel);
+        if ($path === null || !is_file($path)) {
+            cms_fail('A referenced media file is no longer available. Remove or replace it before saving.', 409);
+        }
+    }
+}
+
+/** Hold the shared index lock across source and artifact changes, including rollback. */
+function cms_run_indexed_mutation($path, string|callable $change, $backupKey = null, $draftPath = null) {
+    cms_with_resource_lock('generated-indexes', function () use ($path, $change, $backupKey, $draftPath) {
+        clearstatcache(true);
         $paths = array_merge(array($path), cms_generated_artifact_paths());
         if ($draftPath !== null) { $paths[] = $draftPath; }
         try { $snapshot = cms_file_snapshot($paths); }
@@ -200,6 +214,7 @@ function cms_run_indexed_mutation($path, callable $write, $backupKey = null, $dr
             $snapshot = null;
         }
         if ($snapshot === null) { throw new CmsIndexedMutationException('Could not prepare the content operation.'); }
+        if (is_string($change)) { cms_require_new_media($snapshot[$path]['data'] ?? '', $change); }
 
         $backup = null;
         try {
@@ -207,7 +222,8 @@ function cms_run_indexed_mutation($path, callable $write, $backupKey = null, $dr
                 $backup = cms_backup($backupKey, $snapshot[$path]['data']);
                 if ($backup === false) { throw new RuntimeException('Could not back up the source.'); }
             }
-            if (!$write()) { throw new RuntimeException('Could not write the source.'); }
+            $written = is_string($change) ? cms_atomic_write($path, $change) : $change();
+            if (!$written) { throw new RuntimeException('Could not write the source.'); }
             if ($draftPath !== null && !cms_clear_draft($draftPath)) {
                 throw new RuntimeException('Could not clear the draft.');
             }
@@ -326,9 +342,7 @@ function cms_write_editor_content($kind, $id, $path, callable $prepare, $publish
         $draftPath = cms_expected_draft_path($kind, $id, $publishedRevision);
         $data = $prepare();
         if ($page) { $data = cms_page_bytes_with_available_route($id, $data); }
-        cms_run_indexed_mutation($path, function () use ($path, $data) {
-            return cms_atomic_write($path, $data);
-        }, cms_target_rel_key($kind, $id), $draftPath);
+        cms_run_indexed_mutation($path, $data, cms_target_rel_key($kind, $id), $draftPath);
         $payload = cms_editor_payload($kind, $path, $kind === 'post' ? null : $id);
         if ($page) { $payload['url'] = cms_page_url($id); }
         return $payload;
@@ -529,10 +543,14 @@ $actionHandlers = array(
         $publishedRevision = cms_content_revision($path);
         if ($publishedRevision === null) { cms_fail('Could not read the current published revision.', 500); }
         $baseRevision = $requestedBase;
+        $previous = '';
         if ($draftRevision !== 'missing') {
             $stored = @file_get_contents($draftPath);
             if ($stored === false) { cms_fail('Could not read the draft.', 500); }
-            list(, $baseRevision) = cms_split_draft_bytes($stored);
+            list($previous, $baseRevision) = cms_split_draft_bytes($stored);
+        } elseif ($publishedRevision !== 'missing') {
+            $previous = @file_get_contents($path);
+            if ($previous === false) { cms_fail('Could not read the published content.', 500); }
         }
         if ($rebase) {
             if ($draftRevision === 'missing' || $requestedBase !== $publishedRevision) {
@@ -552,7 +570,11 @@ $actionHandlers = array(
         } else {
             $data = $md;
         }
-        if (!cms_atomic_write($draftPath, cms_draft_bytes($data, $baseRevision))) { cms_fail('Could not save draft.', 500); }
+        cms_with_resource_lock('generated-indexes', function () use ($draftPath, $previous, $data, $baseRevision) {
+            clearstatcache(true);
+            cms_require_new_media($previous, $data);
+            if (!cms_atomic_write($draftPath, cms_draft_bytes($data, $baseRevision))) { cms_fail('Could not save draft.', 500); }
+        });
         return cms_draft_payload($kind, $id, $key, $publishedRevision);
     });
     cms_json(array('ok' => true, 'draft' => $draft));
@@ -641,9 +663,7 @@ $actionHandlers = array(
         cms_require_revision($path);
         list($meta, $body) = cms_parse_front_matter(file_get_contents($path));
         $meta = cms_post_meta_from_request($meta, true);
-        cms_run_indexed_mutation($path, function () use ($path, $meta, $body) {
-            return cms_atomic_write($path, cms_build_front_matter($meta, $body));
-        }, 'posts/' . $slug);
+        cms_run_indexed_mutation($path, cms_build_front_matter($meta, $body), 'posts/' . $slug);
         return array('ok' => true, 'meta' => $meta, 'revision' => cms_content_revision($path));
     });
     cms_json($result);
@@ -668,9 +688,7 @@ $actionHandlers = array(
         ), "Post content…\n");
         try {
             return cms_with_resource_lock('posts/' . $slug, function () use ($path, $slug, $data) {
-                cms_run_indexed_mutation($path, function () use ($path, $data) {
-                    return cms_atomic_write($path, $data);
-                });
+                cms_run_indexed_mutation($path, $data);
                 return array('ok' => true, 'slug' => $slug, 'revision' => cms_content_revision($path),
                     'url' => cms_post_url($slug));
             });
@@ -753,7 +771,7 @@ $actionHandlers = array(
             clearstatcache(true);
             $data = str_replace("\r\n", "\n", $markdown);
             if ($page) { $data = cms_page_bytes_with_available_route($key, $data); }
-            cms_run_indexed_mutation($path, static fn () => cms_atomic_write($path, $data));
+            cms_run_indexed_mutation($path, $data);
         };
         if ($page) { cms_with_resource_lock('page-routes', $create); }
         else { $create(); }
@@ -791,20 +809,23 @@ $actionHandlers = array(
     $asset = cms_media_asset($rel);
     if (!$asset) { cms_fail('File not found.', 404); }
     $path = cms_media_path($rel, true);
-    cms_mutate_locked('media:' . $rel, function () use ($asset, $path) {
-        cms_require_revision($path);
-        if (cms_media_reference_impacts($asset['url'], $asset['rel'])) {
-            cms_fail('This file is still referenced by content. Remove references before deleting it.', 409);
-        }
-        $metaPath = cms_media_meta_path($path);
-        $snapshot = cms_file_snapshot(array($path, $metaPath));
-        if ($snapshot === null) { cms_fail('Could not prepare the media operation.', 500); }
-        if (!$path || !PagecoreOperationalBoundary::delete($path, 'media.delete', false)->ok) { cms_fail('Could not delete file.', 500); }
-        if (is_file($metaPath) && !PagecoreOperationalBoundary::delete($metaPath, 'media.metadata.delete', false)->ok) {
-            $restored = cms_restore_file_snapshot($snapshot);
-            error_log('CMS: media deletion rolled back after metadata delete failure; rollback ' . ($restored ? 'succeeded' : 'failed'));
-            cms_fail('The media operation could not be completed. No changes were published.', 500);
-        }
+    cms_mutate_locked('media:' . $asset['rel'], function () use ($asset, $path) {
+        cms_with_resource_lock('generated-indexes', function () use ($asset, $path) {
+            clearstatcache(true);
+            cms_require_revision($path);
+            if (cms_media_reference_impacts($asset['url'], $asset['rel'])) {
+                cms_fail('This file is still referenced by content. Remove references before deleting it.', 409);
+            }
+            $metaPath = cms_media_meta_path($path);
+            $snapshot = cms_file_snapshot(array($path, $metaPath));
+            if ($snapshot === null) { cms_fail('Could not prepare the media operation.', 500); }
+            if (!$path || !PagecoreOperationalBoundary::delete($path, 'media.delete', false)->ok) { cms_fail('Could not delete file.', 500); }
+            if (is_file($metaPath) && !PagecoreOperationalBoundary::delete($metaPath, 'media.metadata.delete', false)->ok) {
+                $restored = cms_restore_file_snapshot($snapshot);
+                error_log('CMS: media deletion rolled back after metadata delete failure; rollback ' . ($restored ? 'succeeded' : 'failed'));
+                cms_fail('The media operation could not be completed. No changes were published.', 500);
+            }
+        });
     });
     cms_audit_event('media.delete', 'success', array('kind' => $asset['kind']));
     cms_json(array('ok' => true));
@@ -864,42 +885,45 @@ $actionHandlers = array(
     $base = PagecoreSlugPolicy::filenameBase($base);
     $sub = PagecoreTimePolicy::now(cms_cfg('timezone', 'UTC'))->format('Y/m');
     $dir = cms_cfg('uploads_dir') . '/' . $sub;
-    $storageLimit = cms_limit('max_upload_storage_bytes', 268435456);
-    $fileLimit = cms_limit('max_upload_files', 2000);
-    $usage = cms_directory_usage(cms_cfg('uploads_dir'), $storageLimit, $fileLimit);
-    if ($usage['exceeded'] || $usage['bytes'] + (int) $f['size'] + 4096 > $storageLimit || $usage['files'] + 2 > $fileLimit) {
-        cms_fail('Upload storage quota has been reached.', 413);
-    }
-    $periodLimit = cms_limit('max_uploads_per_month', 200);
-    $periodUsage = cms_directory_usage($dir, PHP_INT_MAX, $periodLimit * 2);
-    if ($periodUsage['files'] + 2 > $periodLimit * 2) {
-        cms_fail('Upload period quota has been reached.', 413);
-    }
-    if (!is_dir($dir) && !mkdir($dir, 0775, true)) { cms_fail('Could not create directory.', 500); }
-    $reserved = null;
-    for ($attempt = 0; $attempt < 5 && $reserved === null; $attempt++) {
-        $name = $base . '-' . bin2hex(random_bytes(8)) . '.' . $ext;
-        $candidate = $dir . '/' . $name;
-        $reservation = PagecoreOperationalBoundary::reserve($candidate, 'media.reserve');
-        if ($reservation->ok) { fclose($reservation->value); $reserved = $candidate; }
-    }
-    if ($reserved === null) { cms_fail('Could not reserve an upload filename.', 500); }
-    if (!move_uploaded_file($f['tmp_name'], $reserved)) {
-        PagecoreOperationalBoundary::delete($reserved, 'media.upload.cleanup');
-        cms_fail('Could not save uploaded file.', 500);
-    }
-    $rel = $sub . '/' . $name;
-    $savedPath = $reserved;
-    if (!cms_media_write_meta($savedPath, array('alt' => $base, 'caption' => ''))) {
-        PagecoreOperationalBoundary::delete($savedPath, 'media.metadata.rollback');
-        cms_fail('Could not save file metadata.', 500);
-    }
-    $asset = cms_media_asset($rel);
-    if (!$asset) {
-        PagecoreOperationalBoundary::delete($savedPath, 'media.asset.rollback');
-        PagecoreOperationalBoundary::delete(cms_media_meta_path($savedPath), 'media.asset.metadata.rollback');
-        cms_fail('Could not read saved file.', 500);
-    }
+    $asset = cms_mutate_locked('generated-indexes', function () use ($f, $dir, $base, $sub, $ext) {
+        clearstatcache(true);
+        $storageLimit = cms_limit('max_upload_storage_bytes', 268435456);
+        $fileLimit = cms_limit('max_upload_files', 2000);
+        $usage = cms_directory_usage(cms_cfg('uploads_dir'), $storageLimit, $fileLimit);
+        if ($usage['exceeded'] || $usage['bytes'] + (int) $f['size'] + 4096 > $storageLimit || $usage['files'] + 2 > $fileLimit) {
+            cms_fail('Upload storage quota has been reached.', 413);
+        }
+        $periodLimit = cms_limit('max_uploads_per_month', 200);
+        $periodUsage = cms_directory_usage($dir, PHP_INT_MAX, $periodLimit * 2);
+        if ($periodUsage['files'] + 2 > $periodLimit * 2) {
+            cms_fail('Upload period quota has been reached.', 413);
+        }
+        if (!is_dir($dir) && !mkdir($dir, 0775, true)) { cms_fail('Could not create directory.', 500); }
+        $reserved = null;
+        $name = '';
+        for ($attempt = 0; $attempt < 5 && $reserved === null; $attempt++) {
+            $name = $base . '-' . bin2hex(random_bytes(8)) . '.' . $ext;
+            $candidate = $dir . '/' . $name;
+            $reservation = PagecoreOperationalBoundary::reserve($candidate, 'media.reserve');
+            if ($reservation->ok) { fclose($reservation->value); $reserved = $candidate; }
+        }
+        if ($reserved === null) { cms_fail('Could not reserve an upload filename.', 500); }
+        if (!move_uploaded_file($f['tmp_name'], $reserved)) {
+            PagecoreOperationalBoundary::delete($reserved, 'media.upload.cleanup');
+            cms_fail('Could not save uploaded file.', 500);
+        }
+        if (!cms_media_write_meta($reserved, array('alt' => $base, 'caption' => ''))) {
+            PagecoreOperationalBoundary::delete($reserved, 'media.metadata.rollback');
+            cms_fail('Could not save file metadata.', 500);
+        }
+        $asset = cms_media_asset($sub . '/' . $name);
+        if (!$asset) {
+            PagecoreOperationalBoundary::delete($reserved, 'media.asset.rollback');
+            PagecoreOperationalBoundary::delete(cms_media_meta_path($reserved), 'media.asset.metadata.rollback');
+            cms_fail('Could not read saved file.', 500);
+        }
+        return $asset;
+    });
     cms_audit_event('media.upload', 'success', array('kind' => $asset['kind'], 'bytes' => (int) $asset['size']));
     cms_json(array(
         'ok' => true,

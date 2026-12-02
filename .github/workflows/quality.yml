@@ -37,3 +37,10 @@ jobs:
       - name: Release artifact and hidden hardening files
         shell: powershell
         run: npm run release:test
+  release-artifact-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release artifact and hidden hardening files
+        shell: pwsh
+        run: ./scripts/Test-ReleaseArtifact.ps1

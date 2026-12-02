@@ -21,7 +21,7 @@ define('CMS_LOADED', 1);
 
 define('CMS_DIR', __DIR__);
 require_once __DIR__ . '/runtime.php';
-define('PAGECORE_VERSION', '2.57.0');
+define('PAGECORE_VERSION', '2.58.0');
 $cmsConfigFile = defined('CMS_CONFIG_FILE') ? CMS_CONFIG_FILE : getenv('PAGECORE_CONFIG');
 // Shared hosts set these with `SetEnv` in .htaccess, which reaches getenv()
 // under mod_php/CGI but only $_SERVER under PHP-FPM. Read both so one
@@ -335,7 +335,7 @@ function cms_with_resource_lock($resource, callable $callback) {
 }
 
 /** Write atomically while retaining a complete recoverable target on Windows failures. */
-function cms_atomic_write($path, $data) {
+function cms_atomic_write($path, $data, ?int $mode = null) {
     $dir = dirname($path);
     if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) { return false; }
     $tmp = $path . '.' . bin2hex(random_bytes(4)) . '.tmp';
@@ -343,6 +343,7 @@ function cms_atomic_write($path, $data) {
     if ($handle === false) { return false; }
     try {
         try {
+            if ($mode !== null && DIRECTORY_SEPARATOR !== '\\' && !chmod($tmp, $mode)) { return false; }
             $written = fwrite($handle, $data);
             if ($written === false || $written !== strlen($data) || !fflush($handle)) { return false; }
             if (function_exists('fsync')) { @fsync($handle); }
@@ -809,18 +810,57 @@ function cms_media_assets($query = '') {
     return $result['items'];
 }
 
+function cms_media_url_aliases(array $urls): array {
+    $absolute = array_map('cms_absolute_url', $urls);
+    return array_values(array_unique(array_merge($urls, $absolute,
+        array_map(static fn ($value) => preg_replace('~^https?:~i', '', $value), $absolute))));
+}
+
+/** Resolve the rendered references to the upload paths they depend on. */
+function cms_managed_media_paths(array $urls): array {
+    if (!$urls) { return array(); }
+    $endpoint = cms_admin_url('media-file.php') . '?path=';
+    $prefixes = array_fill_keys(array_map(PagecoreMediaReferences::identity(...), cms_media_url_aliases(array($endpoint))), true);
+    $legacy = cms_cfg('uploads_url', '');
+    if ($legacy !== '' && !str_contains($legacy, '?')) {
+        $aliases = cms_media_url_aliases(array(rtrim($legacy, '/') . '/'));
+        $prefixes += array_fill_keys(array_map(PagecoreMediaReferences::identity(...), $aliases), false);
+    }
+    $paths = array();
+    foreach ($urls as $url) {
+        $identity = PagecoreMediaReferences::identity($url);
+        foreach ($prefixes as $prefix => $encoded) {
+            if (!str_starts_with($identity, $prefix)) { continue; }
+            $rel = substr($identity, strlen($prefix));
+            if ($encoded) { $rel = rawurldecode($rel); }
+            $rel = str_replace('\\', '/', $rel);
+            if (cms_media_is_valid_rel($rel)) { $paths[cms_media_reference_key($rel)] = $rel; }
+            break;
+        }
+    }
+    return $paths;
+}
+
+function cms_media_reference_key(string $rel): string {
+    $rel = str_replace('\\', '/', $rel);
+    return DIRECTORY_SEPARATOR === '\\' ? strtolower($rel) : $rel;
+}
+
 function cms_media_reference_impacts($url, $rel = '') {
     $needles = array($url);
     if ($rel !== '' && cms_cfg('uploads_url', '') !== '') {
         $needles[] = rtrim(cms_cfg('uploads_url'), '/') . '/' . str_replace('%2F', '/', rawurlencode(str_replace('\\', '/', $rel)));
     }
-    $absolute = array_map('cms_absolute_url', $needles);
-    $needles = array_values(array_unique(array_merge($needles, $absolute,
-        array_map(static fn ($value) => preg_replace('~^https?:~i', '', $value), $absolute))));
+    $needles = cms_media_url_aliases($needles);
     $identities = array_map(PagecoreMediaReferences::identity(...), $needles);
+    $relKey = $rel !== '' ? cms_media_reference_key($rel) : null;
+    $referencesAsset = static function (array $urls) use ($identities, $relKey): bool {
+        return ($relKey !== null && isset(cms_managed_media_paths($urls)[$relKey]))
+            || (bool) array_intersect($identities, array_map(PagecoreMediaReferences::identity(...), $urls));
+    };
     $impacts = array();
     foreach (cms_cfg('static_media_references', array()) as $reference) {
-        if (in_array(PagecoreMediaReferences::identity($reference), $identities, true)) {
+        if ($referencesAsset(array($reference))) {
             $impacts[] = array('type' => 'static', 'source' => 'configuration');
         }
     }
@@ -837,7 +877,7 @@ function cms_media_reference_impacts($url, $rel = '') {
         foreach ($it as $file) {
             if (!$file->isFile() || strtolower($file->getExtension()) !== 'md') { continue; }
             $markdown = @file_get_contents($file->getPathname());
-            if ($markdown === false || PagecoreMediaReferences::matches($markdown, $needles)) {
+            if ($markdown === false || $referencesAsset(PagecoreMediaReferences::urls($markdown))) {
                 $relative = PagecorePathPolicy::relativeTo($file->getPathname(), $base);
                 $impacts[] = array('type' => $markdown === false ? 'unreadable' : $type,
                     'source' => $relative !== null ? $relative : $file->getFilename());

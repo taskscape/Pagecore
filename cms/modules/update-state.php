@@ -48,6 +48,7 @@ final class PagecoreUpdateState {
 
     public static function read($stateDirectory) {
         $path = self::statePath($stateDirectory);
+        clearstatcache(true, $path);
         if (!is_file($path)) { return self::blank(); }
         $decoded = PagecoreJsonPolicy::decodeObject((string) @file_get_contents($path));
         if (!$decoded->ok || !isset($decoded->value['schema']) || (int) $decoded->value['schema'] !== self::SCHEMA) {
@@ -71,6 +72,42 @@ final class PagecoreUpdateState {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Serialize the small read/modify/write critical sections separately from
+     * fetching and installing. A null result means no state could be written.
+     */
+    public static function change($stateDirectory, callable $change) {
+        $lock = self::openStatusLock($stateDirectory, 'update-status.lock', LOCK_EX);
+        if ($lock === null) { return null; }
+        try {
+            $current = self::read($stateDirectory);
+            $next = $change($current);
+            if ($next === null) { return $current; }
+            return self::write($stateDirectory, $next) ? $next : null;
+        } finally {
+            self::unlock($lock);
+        }
+    }
+
+    /** A worker holds this across its request. OS locks clear on process exit. */
+    public static function lockCheck($stateDirectory, &$busy) {
+        return self::openStatusLock($stateDirectory, 'update-check.lock', LOCK_EX | LOCK_NB, $busy);
+    }
+
+    private static function openStatusLock($stateDirectory, $name, $operation, &$busy = null) {
+        $busy = false;
+        if (!self::ensureDirectory($stateDirectory)) { return null; }
+        $handle = @fopen(rtrim($stateDirectory, '/\\') . '/' . $name, 'c+b');
+        if ($handle === false) { return null; }
+        $wouldBlock = 0;
+        if (!flock($handle, $operation, $wouldBlock)) {
+            $busy = $wouldBlock !== 0;
+            fclose($handle);
+            return null;
+        }
+        return $handle;
     }
 
     /** Non-blocking exclusive lock. Returns a handle, or null when already held. */

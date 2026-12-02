@@ -5,11 +5,32 @@
     var previewGeneration = 0;
     var previewController = null;
     var uploadTail = Promise.resolve();
+    var markdown = '';
+    var insertions = new Set();
 
     function cancelPreview() {
       previewGeneration += 1;
       if (previewController) { previewController.abort(); }
       previewController = null;
+    }
+
+    function adjustInsertions(next) {
+      if (insertions.size && markdown !== next) {
+        var start = 0;
+        var oldEnd = markdown.length;
+        var newEnd = next.length;
+        while (start < oldEnd && start < newEnd && markdown[start] === next[start]) start++;
+        while (oldEnd > start && newEnd > start && markdown[oldEnd - 1] === next[newEnd - 1]) {
+          oldEnd--;
+          newEnd--;
+        }
+        insertions.forEach(function (insertion) {
+          if (insertion.offset === null) return;
+          if (insertion.offset >= oldEnd) insertion.offset += newEnd - oldEnd;
+          else if (insertion.offset > start) insertion.offset = null;
+        });
+      }
+      markdown = next;
     }
 
     return {
@@ -20,6 +41,13 @@
       },
       cancelPreview: cancelPreview,
       isCurrentPreview: function (generation) { return generation === previewGeneration; },
+      trackInsertion: function (offset) {
+        var insertion = { offset: offset };
+        insertions.add(insertion);
+        return insertion;
+      },
+      adjustInsertions: adjustInsertions,
+      releaseInsertion: function (insertion) { insertions.delete(insertion); },
       enqueueUpload: function (operation) {
         var next = uploadTail.then(operation, operation);
         uploadTail = next.catch(function () {});

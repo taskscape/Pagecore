@@ -275,19 +275,24 @@ function cms_media_bytes($bytes) {
 
     function insert(card) {
       var markdown = card.getAttribute('data-media-markdown') || '';
-      if (window.opener && !window.opener.closed && typeof window.opener.cmsInsertMedia === 'function') {
-        window.opener.cmsInsertMedia(markdown);
-        window.close();
-        return;
+      try {
+        if (window.opener && !window.opener.closed && typeof window.opener.cmsInsertMedia === 'function'
+            && window.opener.cmsInsertMedia(window, markdown)) {
+          window.close();
+          return;
+        }
+      } catch (error) {
+        if (error.name !== 'SecurityError') throw error;
       }
+      var fallback = 'Could not insert into the editor. Copy this Markdown: ' + markdown;
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(markdown).then(function () {
-          setStatus(card, 'Markdown copied.');
+          setStatus(card, 'Could not insert into the editor. Markdown copied.');
         }).catch(function () {
-          setStatus(card, markdown);
+          setStatus(card, fallback);
         });
       } else {
-        setStatus(card, markdown);
+        setStatus(card, fallback);
       }
     }
 
@@ -303,7 +308,7 @@ function cms_media_bytes($bytes) {
         uploadButton.disabled = true;
         uploadButton.lastChild.textContent = ' Uploading…';
         client.upload('upload', form).then(function (json) {
-            location.href = cfg.media + '?q=' + encodeURIComponent(json.asset.rel || file.name);
+            location.href = cfg.media + '?q=' + encodeURIComponent(json.asset.rel || file.name) + (cfg.picker ? '&picker=1' : '');
         }).catch(function (err) {
           alert(err.message || 'Upload failed.');
           uploadButton.disabled = false;

@@ -14,7 +14,12 @@ final class PagecoreWordPressImportPolicy {
         // percent-decoding, so cut there first: page builders append asset ids
         // (…/photo.jpg?id=949) that are not part of the filename on disk.
         $path = (string) $path;
-        $path = rawurldecode(substr($path, 0, strcspn($path, '?#')));
+        return self::validateUploadRelativePath(rawurldecode(substr($path, 0, strcspn($path, '?#'))));
+    }
+
+    /** Validate a filesystem-relative path without applying URL decoding. */
+    public static function validateUploadRelativePath($path) {
+        $path = (string) $path;
         if ($path === '' || strpos($path, "\0") !== false) { return null; }
         $path = str_replace('\\', '/', $path);
         if ($path[0] === '/' || preg_match('~^[A-Za-z]:~', $path)) { return null; }

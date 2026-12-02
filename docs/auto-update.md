@@ -264,10 +264,10 @@ gets `busy`, never a second concurrent swap.
 | 3 | `extract` | `ZipArchive`, else `PharData` for `.tar.gz` | abort, discard work dir |
 | 4 | `verify` | every `manifest.json` entry present and hash-matched; no extra files; manifest `version`/`commit` equal the feed's; new tree contains `cms/engine.php` and a `cms/build.json` naming the expected commit | abort, discard work dir |
 | 5 | `stage` | Move the extracted `cms` to `<siteroot>/cms.new-<id>` on the same filesystem | abort, remove staged dir |
-| 6 | `preserve` | Carry over configured preserved files and validate staged PHP | abort, remove staged dir |
+| 6 | `preserve` | Carry over configured preserved files, lint shipped PHP, and boot the staged engine in a separate process | abort, remove staged dir |
 | 7 | `snapshot` | Install the stable CLI launcher and back up the live engine under `update_work_dir` | abort, keep the live engine |
 | 8 | `commit` | Record a prepared swap journal, rename live to `cms.old-<id>`, and promote staged to live | recover the previous engine |
-| 9 | `postcheck` | Structurally check the live tree and persist the committed phase | roll back if verification or recording fails |
+| 9 | `postcheck` | Compare live file hashes, boot the promoted engine in a separate process, and persist the committed phase | roll back if verification or recording fails |
 | 10 | `finalize` | Reset opcode cache where available, clean temporary trees, clear the journal, and prune retained snapshots | launcher can retry cleanup |
 
 ### 6.1 The running-code hazard
@@ -309,11 +309,17 @@ cleanup if the new engine was committed. The private snapshot remains available.
 
 ### 6.4 Honest limits of `postcheck`
 
-Before promotion the installer checks manifest hashes and validates the staged
-PHP. After promotion it checks that declared engine files are present and that
-`engine.php` parses. A separate process is required to verify full application
-startup. The journal and retained snapshot remain available if rollback is
-interrupted.
+The installer lints the shipped PHP and starts `engine.php` against the site
+configuration before promotion. It checks the promoted files and repeats the
+bootstrap before recording the commit. The recovery launcher also verifies
+bootstrap before finalizing a swap. These checks use a CLI runtime with the
+same PHP major and minor version as the active worker. Hosts need to permit
+`proc_open` and `proc_terminate`. Set `update_php_cli` to an absolute path
+when the CLI executable lives outside PHP's binary directory.
+
+The CLI bootstrap checks configuration and runtime dependencies. Serving the
+site still depends on the web server and its PHP runtime settings. The journal
+and snapshot remain available if rollback is interrupted.
 
 ## 7. Admin surface
 

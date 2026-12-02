@@ -41,6 +41,32 @@ $root = sys_get_temp_dir() . '/pagecore-statistics-' . bin2hex(random_bytes(8));
 mkdir($root, 0700);
 $GLOBALS['CMS_CONFIG']['content_dir'] = $root;
 try {
+    $originalHash = password_hash('original-fixture-password', PASSWORD_BCRYPT, array('cost' => 4));
+    $GLOBALS['CMS_CONFIG']['password_hash'] = $originalHash;
+    [$oldCookie, $oldReaderId, $oldFirstDay] = PagecoreStatistics::identity('', $day, $originalHash);
+    [$otherOldCookie, $otherOldId] = PagecoreStatistics::identity('', $day, $originalHash);
+    $keys = cms_statistics_signing_keys($monday->getTimestamp());
+    statistics_check($keys['key'] !== $originalHash && $keys['legacy'] === $originalHash, 'Statistics must provision an independent signer and preserve prior cookies.');
+    if (DIRECTORY_SEPARATOR !== '\\') {
+        statistics_check((fileperms($root . '/.state/statistics-keys.json') & 0777) === 0600, 'Statistics keys must be written with private file permissions.');
+    }
+    [$renewed, $renewedId, $renewedFirstDay] = PagecoreStatistics::identity($oldCookie, $day, $keys['key'], $keys['legacy']);
+    statistics_check($renewed !== $oldCookie && $renewedId === $oldReaderId && $renewedFirstDay === $oldFirstDay, 'Migrating a cookie must preserve its reader and first day.');
+
+    // Both rehashing the same password and rotating to a different one keep the signing keys.
+    foreach (array('original-fixture-password', 'rotated-fixture-password') as $password) {
+        $GLOBALS['CMS_CONFIG']['password_hash'] = password_hash($password, PASSWORD_BCRYPT, array('cost' => 4));
+        $current = cms_statistics_signing_keys($tuesday->getTimestamp());
+        statistics_check($current === $keys, 'Password rotation changed persisted reader keys.');
+        statistics_check(PagecoreStatistics::identity($renewed, $next, $current['key'], $current['legacy']) === array($renewed, $oldReaderId, $oldFirstDay),
+            'A reader migrated before password rotation appeared new.');
+        [, $lateReaderId, $lateFirstDay] = PagecoreStatistics::identity($otherOldCookie, $next, $current['key'], $current['legacy']);
+        statistics_check($lateReaderId === $otherOldId && $lateFirstDay === $day, 'A pre-upgrade cookie returning after rotation appeared new.');
+    }
+    $expiredKeys = cms_statistics_signing_keys($keys['legacy_until']);
+    statistics_check($expiredKeys['key'] === $keys['key'] && $expiredKeys['legacy'] === null,
+        'Legacy cookie expiry must remove the old signer while retaining the permanent key.');
+
     $post = PagecoreStatistics::sidecar('post', 'launch-notes');
     $page = PagecoreStatistics::sidecar('page', 'about/team');
     cms_statistics_record($post, array($day, $newReader, $firstDay, 'Launch notes'), $monday);

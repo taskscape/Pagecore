@@ -28,6 +28,7 @@ New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 $archive = Join-Path $outputRoot "pagecore-$version-$shortCommit.zip"
 $staging = Join-Path ([System.IO.Path]::GetTempPath()) ('pagecore-release-' + [guid]::NewGuid().ToString('N'))
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 try {
     New-Item -ItemType Directory -Path $staging | Out-Null
@@ -51,14 +52,26 @@ try {
         channel = $Channel
     }
     [System.IO.File]::WriteAllText((Join-Path $staging 'cms\build.json'), ($stamp | ConvertTo-Json -Depth 3), $utf8NoBom)
-    $manifestFiles =Get-ChildItem -LiteralPath $staging -File -Recurse | ForEach-Object {
+    foreach ($guard in @('cms/.htaccess', 'content/.htaccess', 'uploads/.htaccess')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staging $guard) -PathType Leaf)) {
+            throw "Release guard is missing: $guard"
+        }
+    }
+    $manifestFiles = Get-ChildItem -LiteralPath $staging -File -Recurse -Force | ForEach-Object {
         $relative = $_.FullName.Substring($staging.Length + 1).Replace('\', '/')
         [ordered]@{ path = $relative; sha256 = Get-PagecoreSha256 -Path $_.FullName }
     } | Sort-Object path
     $manifest = [ordered]@{ schema = 1; version = $version; commit = $commit; files = @($manifestFiles) }
     [System.IO.File]::WriteAllText((Join-Path $staging 'manifest.json'), ($manifest | ConvertTo-Json -Depth 5), $utf8NoBom)
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-    Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $archive -CompressionLevel Optimal
+    # Archive the exact paths included in the manifest, including dotfiles on Unix.
+    $zip = [System.IO.Compression.ZipFile]::Open($archive, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($relative in @($manifestFiles.path) + 'manifest.json') {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, (Join-Path $staging $relative), $relative, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+        }
+    } finally { $zip.Dispose() }
     $archiveSha256 = Get-PagecoreSha256 -Path $archive
     $checksumFile = "$archive.sha256"
     [System.IO.File]::WriteAllText($checksumFile, "$archiveSha256  $([System.IO.Path]::GetFileName($archive))`n", $utf8NoBom)

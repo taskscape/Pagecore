@@ -253,11 +253,11 @@ final class PagecoreWordPressShortcodes {
     /** Resolve a WordPress attachment id to an <img> under the Pagecore uploads URL. */
     private function image($id, $alt = '') {
         $id = trim((string) $id);
-        if ($id === '' || !isset($this->attachments[$id])) {
+        if ($id === '' || !array_key_exists($id, $this->attachments)) {
             if ($id !== '') { $this->diagnostics['image-unresolved'] = true; }
             return '';
         }
-        $path = PagecoreWordPressImportPolicy::uploadRelativePath($this->attachments[$id]);
+        $path = PagecoreWordPressImportPolicy::validateUploadRelativePath($this->attachments[$id]);
         if ($path === null) { $this->diagnostics['image-unsafe'] = true; return ''; }
         $src = $this->uploadsUrl . '/' . str_replace('%2F', '/', rawurlencode($path));
         return '<img src="' . htmlspecialchars($src, ENT_QUOTES, 'UTF-8') . '" alt="'

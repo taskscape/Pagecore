@@ -312,6 +312,8 @@ foreach (array(
     array(file_get_contents(dirname(__DIR__) . '/cms/engine.php'), '<?php echo "fixture";', 'runtime.php'),
     array($goodEngine, "<?php require_once __DIR__ . '/missing.php';", 'missing.php'),
     array($goodEngine, '<?php function broken( {', 'modules/sample.php did not parse'),
+    array($goodEngine, "<?php\ndefine('LINT_FIXTURE', true);\ndeclare(strict_types=1);", 'could not compile cms/modules/sample.php'),
+    array($goodEngine . "throw new RuntimeException('Runtime startup failed.');\n", '<?php echo "";', 'could not start with the site configuration'),
 ) as $invalidRelease) {
     mkdir($root, 0700, true);
     $site = installer_site($root, $oldCommit);
@@ -326,6 +328,17 @@ foreach (array(
     installer_check($installer->snapshots() === array(), 'A validation failure created a rollback snapshot.');
     PagecoreUpdateFiles::removeTree($root);
 }
+
+/* --------------------------------------- standalone recovery checks boot */
+mkdir($root, 0700, true);
+$site = installer_site($root, $oldCommit);
+$archive = installer_archive($root, 'release.zip', $newCommit, $goodEngine);
+$installer = installer_make($site, $root, $archive, $hosts);
+installer_check($installer->prepareRecovery(), 'Could not prepare the launcher for the runtime regression.');
+file_put_contents($site . '/cms/engine.php', "<?php\ndefine('PAGECORE_VERSION', '2.49.0');\ndeclare(strict_types=1);\n");
+list($status, $output) = installer_child(array($site . PagecoreUpdateRecovery::LAUNCHER, '--recover'));
+installer_check($status === 1, 'The launcher reported that a compile-broken engine was healthy: ' . $output);
+PagecoreUpdateFiles::removeTree($root);
 
 /* --------------------------------------------- postcheck triggers rollback */
 mkdir($root, 0700, true);

@@ -145,13 +145,26 @@ it, and the import stops and says so rather than trying to get past it.
   Windows Explorer's FTP, which speaks only plaintext and would put the password
   on the wire in the clear.
 
-- **Upload new engine** — uploads the engine to `<remote>/cms`. It sends only
-  the engine's own files — the PHP in the engine root plus `assets`, `lib` and
-  `modules`, which is the same set the release build takes from `cms` — and
-  never `config.php`. Everything else in the folder is left alone and listed in
-  the log, so pointing at a repository can no longer push `.git`,
-  `node_modules`, test output or another site's content. The log names the
-  folder and the `PAGECORE_VERSION` it recognised before the first transfer.
+- **Upload new engine** — uploads PageCore's engine files to a staging
+  directory under the site's existing `pagecore-private` sibling. It checks
+  the uploaded bytes and copies any existing `cms/config.php` from the host
+  into that stage. Once the tree is ready, it renames the live engine to the
+  private rollback directory and promotes the stage to `<remote>/cms` in the
+  same connection. The operation requires a host that can rename directories
+  between these paths on the same filesystem. The two renames can briefly
+  leave the live path unavailable during an upgrade. For a first installation,
+  create the private sibling and configure the site first. With no existing
+  `cms` directory, the verified stage is installed in one rename.
+
+  The log names the staging and rollback paths. An interrupted upload leaves
+  the live engine in service. If activation fails after the first rename, the
+  app attempts to restore the previous engine. If it cannot determine or
+  restore the remote state, the private `engine-deploy.lock` remains. Use the
+  logged paths to restore the previous tree to `cms`, then remove the empty lock
+  directory. Retained stages and backups are in private storage and can be
+  removed after confirming the installation is healthy. This check verifies
+  uploaded files and directory operations over FTPS/SFTP. It does not execute
+  PHP on the host.
 - **Upload new content** — publishes the site: `public_html` to the remote
   document root, and `pagecore-private` to its sibling on the host. Like the
   engine button it sends only what belongs to a Pagecore site — the templates,

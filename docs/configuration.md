@@ -19,6 +19,8 @@ An engaged read requires at least 15 seconds with the content visible and, on lo
 
 Each post stores its reads in `content/posts/<slug>.readers.jsonl` beside its Markdown. Each page stores its reads in `content/pages/<key>/.readers.jsonl` beside its Markdown regions. Each line records the local read date, hashed reader ID, first-read date, and title. Reports cover the latest 730 days. An active sidecar drops older entries and merges repeated readers per day when its next calendar month starts receiving reads. Inactive sidecars remain on disk until another qualifying read or operator cleanup. Keep these files in Pagecore's private content directory and include them in backups if you need the reporting history. Preserve the sidecar alongside the matching Markdown when moving or archiving content.
 
+Keep the private `content/.state/statistics-keys.json` file in the same backup. It contains the site's reader-cookie signing key and temporarily retains the previous signer while older cookies are renewed. After upgrading a site with existing statistics, visit a public tracked page with the original administrator password configuration before rotating it. This lets PageCore recognize existing reader cookies and renew them with the independent signing key. Later password rotations leave reader identities intact.
+
 ## Other settings
 
 Production startup requires HTTPS, secure cookies, HSTS, an HTTPS `site_url`, a supported password hash, and `development_only`/`demo_credentials` set to `false`. The configuration file, content, backups, uploads, rate-limit state, and audit log must remain outside the document root. `content_dir`, `backup_dir`, and `uploads_dir` must be distinct absolute paths.

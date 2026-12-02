@@ -96,6 +96,12 @@ final class PagecoreUpdateInstaller {
         $transportSupport = PagecoreUpdateTransport::available();
         $checks[] = $this->check('transport', 'HTTPS client available', $transportSupport,
             $transportSupport ? 'curl or allow_url_fopen is available.' : 'Install curl or enable allow_url_fopen.');
+        if ($this->option('apply', false)) {
+            $validationRuntime = PagecoreUpdateRecovery::sameRuntimeAvailable($this->option('php_cli', ''));
+            $checks[] = $this->check('php_validation', 'PHP CLI for update validation', $validationRuntime,
+                $validationRuntime ? 'A matching PHP CLI can compile and start the staged engine.'
+                : 'Allow PHP child processes and make the matching PHP CLI available, or set update_php_cli.');
+        }
 
         if (is_array($feed)) {
             $required = ((int) $feed['archive_bytes']) * 3;
@@ -160,7 +166,7 @@ final class PagecoreUpdateInstaller {
         $lock = PagecoreUpdateState::lock($this->stateDirectory);
         if ($lock === null) { return false; }
         try {
-            return PagecoreUpdateRecovery::installLauncher($this->siteRoot, $this->stateDirectory, $this->workDirectory);
+            return $this->installLauncher();
         } finally {
             PagecoreUpdateState::unlock($lock);
         }
@@ -173,7 +179,7 @@ final class PagecoreUpdateInstaller {
             return new PagecoreUpdateOutcome(false, 'busy', 'Another update is already running.', 'lock');
         }
         try {
-            if (!PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory)) {
+            if (!$this->recover()) {
                 return new PagecoreUpdateOutcome(false, 'failed', 'Resolve the interrupted engine update before applying a new release.', 'recovery');
             }
             return $this->run($feed, $environment);
@@ -246,6 +252,7 @@ final class PagecoreUpdateInstaller {
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'preserve', 'Could not carry the existing configuration into the new engine.', $from, $to);
             }
+            $phpFiles = array();
             foreach (array_keys($manifest['files']) as $relative) {
                 if (!str_starts_with($relative, 'cms/') || !str_ends_with(strtolower($relative), '.php')) { continue; }
                 $validationError = PagecoreUpdateArchive::phpValidationError($staged, substr($relative, 4));
@@ -253,8 +260,25 @@ final class PagecoreUpdateInstaller {
                     PagecoreUpdateFiles::removeTree($staged);
                     return $this->abort($work, 'validate', $validationError, $from, $to);
                 }
+                $phpFiles[$relative] = $staged . '/' . substr($relative, 4);
             }
-            if (!PagecoreUpdateRecovery::installLauncher($this->siteRoot, $this->stateDirectory, $this->workDirectory)) {
+            $phpCli = $this->option('php_cli', '');
+            if (!PagecoreUpdateRecovery::lint($phpCli, array_values($phpFiles))) {
+                $diagnostic = 'PHP could not compile the staged release.';
+                foreach ($phpFiles as $relative => $path) {
+                    if (!PagecoreUpdateRecovery::lint($phpCli, array($path))) {
+                        $diagnostic = 'PHP could not compile ' . $relative . '.';
+                        break;
+                    }
+                }
+                PagecoreUpdateFiles::removeTree($staged);
+                return $this->abort($work, 'validate', $diagnostic, $from, $to);
+            }
+            if (!$this->engineHealthy($staged)) {
+                PagecoreUpdateFiles::removeTree($staged);
+                return $this->abort($work, 'validate', 'The staged engine could not start with the site configuration.', $from, $to);
+            }
+            if (!$this->installLauncher()) {
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'stage', 'Could not install the recovery launcher beside the engine.', $from, $to);
             }
@@ -272,7 +296,7 @@ final class PagecoreUpdateInstaller {
             }
             $live = $this->cmsDirectory();
             if (!$this->renameDirectory($live, $retired)) {
-                PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory);
+                $this->recover();
                 return $this->abort($work, 'commit', 'Could not retire the current engine directory.', $from, $to);
             }
             if (!$this->renameDirectory($staged, $live)) {
@@ -289,14 +313,14 @@ final class PagecoreUpdateInstaller {
             if (!PagecoreUpdateRecovery::writeJournal($this->stateDirectory, $identifier, 'committed')) {
                 return $this->rollback($work, $staged, $retired, true, 'commit', 'Could not persist the verified update.', $from, $to);
             }
-            if (!PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory)) {
+            if (!$this->recover()) {
                 return new PagecoreUpdateOutcome(true, 'applied', 'Updated to ' . $to . '. The recovery launcher can finish cleanup.', 'finalize', $from, $to);
             }
             $this->pruneSnapshots();
             return new PagecoreUpdateOutcome(true, 'applied', 'Updated to ' . $to . '.', 'finalize', $from, $to);
         } catch (Throwable $error) {
             if (PagecoreUpdateRecovery::pending($this->stateDirectory)) {
-                PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory);
+                $this->recover();
             } else {
                 PagecoreUpdateFiles::removeTree($staged);
                 PagecoreUpdateFiles::removeTree($work);
@@ -322,7 +346,7 @@ final class PagecoreUpdateInstaller {
         $replacementMoved = !$installedReplacement || $this->renameDirectory($live, $staged);
         $restored = $replacementMoved && $this->renameDirectory($retired, $live);
         clearstatcache(true);
-        if (!$restored || !PagecoreUpdateArchive::parses($live . '/engine.php')) {
+        if (!$restored || !$this->engineHealthy($live)) {
             $location = is_dir($retired) ? ' The previous engine is in ' . basename($retired) . '.' : '';
             return $this->abort($work, 'rollback', $failure . ' Automatic rollback failed.' . $location . ' Restore a working CMS before resuming updates.', $from, $to);
         }
@@ -390,15 +414,35 @@ final class PagecoreUpdateInstaller {
         return true;
     }
 
-    /** Structural proof that the swapped tree is complete and parseable. */
+    private function installLauncher() {
+        return PagecoreUpdateRecovery::installLauncher($this->siteRoot, $this->stateDirectory, $this->workDirectory,
+            $this->option('php_cli', ''), $this->option('config_file', ''));
+    }
+
+    private function recover() {
+        return PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory,
+            $this->option('php_cli', ''), $this->option('config_file', ''));
+    }
+
+    private function engineHealthy($directory) {
+        return PagecoreUpdateRecovery::engineHealthy($directory, $this->siteRoot,
+            $this->option('php_cli', ''), $this->option('config_file', ''));
+    }
+
+    /** Confirm that the promoted files match the verified build and boot there. */
     private function postcheck($live, array $manifest) {
+        $preserved = (array) $this->option('preserve', array('config.php'));
         foreach ($manifest['files'] as $relative => $expected) {
             if (strncmp($relative, 'cms/', 4) !== 0) { continue; }
-            $path = $live . '/' . substr($relative, 4);
+            $name = substr($relative, 4);
+            $path = $live . '/' . $name;
             if (!is_file($path)) { return 'The installed engine is missing ' . $relative . '.'; }
+            if (!in_array($name, $preserved, true) && hash_file('sha256', $path) !== $expected) {
+                return 'The installed engine differs from the verified release: ' . $relative . '.';
+            }
         }
-        if (!PagecoreUpdateArchive::parses($live . '/engine.php')) {
-            return 'The installed engine did not parse.';
+        if (!$this->engineHealthy($live)) {
+            return 'The installed engine could not start with the site configuration.';
         }
         return null;
     }

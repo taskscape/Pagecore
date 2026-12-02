@@ -381,15 +381,79 @@ public class Deployer
     public void UploadEngine(Endpoint ep, string user, string pass, EngineLayout.Plan plan, string remoteWebsite)
     {
         Preflight(ep);
-        string remoteCms = remoteWebsite.TrimEnd('/') + "/cms";
+        remoteWebsite = remoteWebsite.Replace('\\', '/').TrimEnd('/');
+        if (!remoteWebsite.StartsWith('/') || remoteWebsite.Any(char.IsControl)
+            || remoteWebsite[1..].Split('/').Any(part => part is "" or "." or ".." or "~"))
+            throw new InvalidOperationException("Use an absolute website folder in the account's FTP or SFTP namespace.");
         _log($"Engine folder: {plan.Root}");
         _log($"Recognised Pagecore {plan.Version} — {plan.Files.Count} engine file(s) to upload.");
         foreach (string skipped in plan.Skipped) _log($"  not part of the engine, leaving alone: {skipped}");
-        _log($"Uploading engine → {remoteCms}");
+        EngineDeployment.Publish(plan, remoteWebsite, DerivePrivateDir(remoteWebsite),
+            new CurlEngineRemote(this, ep, user, pass), _log);
+    }
 
-        var progress = new Progress();
-        Send(ep, user, pass, plan.Files, remoteCms, progress);
-        Summarize(plan.Skipped.Count, progress);
+    private sealed class CurlEngineRemote(Deployer deployer, Endpoint endpoint, string user, string password) : IEngineRemote
+    {
+        private string Url(string path) => endpoint.Url(string.Join('/', path.Split('/').Select(Uri.EscapeDataString)));
+
+        // FTP URLs resolve from the login directory. SFTP quotes use absolute paths.
+        private string QuotePath(string path) => endpoint.IsFtp
+            ? path.TrimStart('/')
+            : $"\"{CurlEscape(path)}\"";
+
+        public HashSet<string> List(string directory)
+        {
+            var (ok, _, error, output) = deployer.RunCurlList(endpoint, user, password, Url(directory + "/"));
+            if (!ok) throw new IOException($"Could not list {directory}: {error}");
+            return output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(line => line.Trim().TrimEnd('/').Split('/')[^1])
+                .ToHashSet(StringComparer.Ordinal);
+        }
+
+        public void CreateDirectory(string directory) =>
+            Quote(endpoint.IsFtp ? $"MKD {QuotePath(directory)}" : $"mkdir {QuotePath(directory)}");
+
+        public void RemoveDirectory(string directory) =>
+            Quote(endpoint.IsFtp ? $"RMD {QuotePath(directory)}" : $"rmdir {QuotePath(directory)}");
+
+        public void Upload(string localPath, string remotePath) => Transfer("upload-file", localPath, remotePath);
+
+        public void Download(string remotePath, string localPath) => Transfer("output", localPath, remotePath);
+
+        public void Rename(params (string Source, string Target)[] moves)
+        {
+            var commands = new List<string>();
+            foreach (var (source, target) in moves)
+            {
+                if (endpoint.IsFtp)
+                {
+                    commands.Add($"RNFR {QuotePath(source)}");
+                    commands.Add($"RNTO {QuotePath(target)}");
+                }
+                else
+                {
+                    commands.Add($"rename {QuotePath(source)} {QuotePath(target)}");
+                }
+            }
+            Quote(commands.ToArray());
+        }
+
+        private void Transfer(string direction, string localPath, string remotePath)
+        {
+            var (ok, error) = deployer.Transfer(endpoint, user, password, direction, localPath, Url(remotePath), remotePath);
+            if (!ok) throw new IOException($"Could not transfer {remotePath}: {error}");
+        }
+
+        private void Quote(params string[] commands)
+        {
+            var config = deployer.BaseConfig(endpoint, user, password, endpoint.Url(endpoint.IsFtp ? "/" : "/~/"), createDirs: false);
+            config.AppendLine("head");
+            config.AppendLine("max-time = 30");
+            foreach (var command in commands)
+                config.AppendLine($"quote = \"{CurlEscape(command)}\"");
+            var (ok, _, error, _) = deployer.RunCurl(config, endpoint);
+            if (!ok) throw new IOException($"The remote directory operation failed: {error}");
+        }
     }
 
     public void UploadContent(Endpoint ep, string user, string pass, SiteLayout.Plan plan, string remoteWebsite)
@@ -639,7 +703,7 @@ public class Deployer
     private (bool ok, int exitCode, string error) RunCurlTransfer(Endpoint ep, string user, string pass,
         string direction, string localFile, string url)
     {
-        var config = BaseConfig(ep, user, pass, url, createDirs: true);
+        var config = BaseConfig(ep, user, pass, url, createDirs: direction == "upload-file");
         config.AppendLine($"{direction} = \"{CurlEscape(localFile.Replace('\\', '/'))}\"");
         var (ok, exitCode, error, _) = RunCurl(config, ep);
         return (ok, exitCode, error);

@@ -48,11 +48,11 @@ $receipts = $_SESSION['cms_statistics_receipts'] ?? array();
 $reader = $receipts[$receiptKey] ?? null;
 if ($reader === null) {
     $cookie = $_COOKIE[$cookieName] ?? '';
-    $secret = cms_cfg('password_hash');
     $minute = intdiv($now->getTimestamp(), 60);
-    // Use the server's client address for short-lived rate buckets only.
-    $source = hash_hmac('sha256', 'rate:' . $minute . ':' . cms_login_source(), $secret);
     try {
+        $keys = cms_statistics_signing_keys($now->getTimestamp());
+        // Use the server's client address for short-lived rate buckets only.
+        $source = hash_hmac('sha256', 'rate:' . $minute . ':' . cms_login_source(), $keys['key']);
         if (!cms_statistics_check_rate($source, $minute)) {
             http_response_code(429);
             exit;
@@ -62,7 +62,9 @@ if ($reader === null) {
             exit;
         }
         $day = $now->format('Y-m-d');
-        [$reader, $identifier, $firstDay] = PagecoreStatistics::identity(is_string($cookie) ? $cookie : '', $day, $secret);
+        [$reader, $identifier, $firstDay] = PagecoreStatistics::identity(
+            is_string($cookie) ? $cookie : '', $day, $keys['key'], $keys['legacy']
+        );
         cms_statistics_record($relative, array($day, $identifier, $firstDay, $target['title']), $now);
         $receipts[$receiptKey] = $reader;
         $_SESSION['cms_statistics_receipts'] = array_slice($receipts, -128, null, true);
