@@ -45,6 +45,40 @@ try {
     if ((Invoke-Import ($common + '--force=1')) -ne 0) { throw 'Forced deterministic rerun failed.' }
     if ((Get-TreeDigest $target) -ne $firstDigest) { throw 'Forced rerun was not byte-for-byte deterministic.' }
 
+    $wrappedSql = Join-Path $testRoot 'wrapped.sql'
+    $wrappedTarget = Join-Path $testRoot 'wrapped-content'
+    $originalSql = [IO.File]::ReadAllText($fixture)
+    $wrappedDump = $originalSql.Replace('INSERT INTO `wp_posts` VALUES', "INSERT`nINTO ``wp_posts```nVALUES")
+    if ($wrappedDump -eq $originalSql) { throw 'The SQL fixture did not contain the expected INSERT header.' }
+    [IO.File]::WriteAllText($wrappedSql, $wrappedDump)
+    if ((Invoke-Import @("--sql=$wrappedSql", "--out-content=$wrappedTarget", '--copy-uploads=0')) -ne 0) { throw 'Wrapped INSERT import failed.' }
+    if ((Get-TreeDigest (Join-Path $wrappedTarget 'posts')) -ne (Get-TreeDigest (Join-Path $target 'posts'))) {
+        throw 'Wrapping an INSERT changed the posts written by the importer.'
+    }
+
+    $emptySql = Join-Path $testRoot 'empty.sql'
+    [IO.File]::WriteAllText($emptySql, "-- No selected content`n")
+    $emptyImport = @("--sql=$emptySql", "--out-content=$target", '--copy-uploads=0', '--force=1')
+    if ((Invoke-Import $emptyImport) -eq 0) { throw 'An empty forced import unexpectedly replaced existing content.' }
+    if ((Get-TreeDigest $target) -ne $firstDigest) { throw 'An empty forced import changed existing content.' }
+    if ((Invoke-Import ($emptyImport + '--allow-empty=1' + '--dry-run=1')) -ne 0) { throw 'An explicitly allowed empty dry run failed.' }
+    if ((Get-TreeDigest $target) -ne $firstDigest) { throw 'An empty dry run changed existing content.' }
+
+    $menuFixture = Join-Path $repoRoot 'tests\fixtures\import-menu-slugs.sql'
+    $menuTarget = Join-Path $testRoot 'menu-content'
+    if ((Invoke-Import @("--sql=$menuFixture", "--out-content=$menuTarget", '--copy-uploads=0', '--post-url=/articles/{slug}/')) -ne 0) {
+        throw 'The menu-slug fixture could not be imported.'
+    }
+    $menu = Get-Content -LiteralPath (Join-Path $menuTarget 'nav.json') -Raw | ConvertFrom-Json
+    if ($menu.Count -ne 2 -or $menu[0].url -ne '/articles/resume-2/' -or $menu[0].label -ne 'Second article' -or
+        $menu[1].url -ne '/about-us/' -or $menu[1].label -ne 'About') {
+        throw 'The importer dropped or misrouted a normalized menu link.'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $menuTarget 'posts\resume-2.md')) -or
+        -not (Test-Path -LiteralPath (Join-Path $menuTarget 'pages\about-us\body.md'))) {
+        throw 'A generated navigation URL does not match the imported content.'
+    }
+
     $env:PAGECORE_IMPORT_FAIL_BASENAME = 'imported-config-fragment.php'
     try {
         if ((Invoke-Import ($common + '--force=1')) -eq 0) { throw 'Injected write failure unexpectedly succeeded.' }

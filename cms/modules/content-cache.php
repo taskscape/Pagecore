@@ -18,18 +18,20 @@ final class PagecoreContentCache {
         return $files;
     }
 
-    public static function manifestMatches($json, $index, $postsDirectory) {
+    public static function manifestMatches($json, $index, $postsDirectory, string $context = '') {
         $decoded = PagecoreJsonPolicy::decodeObject((string) $json);
         $stored = $decoded->ok ? $decoded->value : null;
-        if (!is_array($stored) || ($stored['version'] ?? null) !== 2
+        if (!is_array($stored) || ($stored['version'] ?? null) !== 3 || ($stored['context'] ?? null) !== $context
             || !is_array($stored['files'] ?? null) || !is_string($stored['index_hash'] ?? null)
             || !hash_equals($stored['index_hash'], hash('sha256', $index))) { return false; }
         return $postsDirectory === null || $stored['files'] === self::manifest($postsDirectory);
     }
 
-    public static function manifestJson(array $files, $index) {
+    public static function manifestJson(array $files, $index, string $context = '') {
         try {
-            return PagecoreJsonPolicy::encodeStrict(array('version' => 2, 'files' => $files, 'index_hash' => hash('sha256', $index)));
+            return PagecoreJsonPolicy::encodeStrict(array(
+                'version' => 3, 'context' => $context, 'files' => $files, 'index_hash' => hash('sha256', $index),
+            ));
         }
         catch (Throwable $error) { return false; }
     }

@@ -11,6 +11,8 @@ route_check(PagecoreRoutes::normalizePrefix('/example//site/') === '/example/sit
 route_check(PagecoreRoutes::normalizePrefix('https://example.test') === null, 'Absolute route prefix was accepted.');
 route_check(!PagecoreRoutes::isLocalRoute('/safe/../private'), 'Traversal sitemap route was accepted.');
 route_check(!PagecoreRoutes::isLocalRoute('//outside.test/path'), 'Protocol-relative sitemap route was accepted.');
+route_check(PagecoreRoutes::origin('https://EXAMPLE.test:443/subdir/') === 'https://example.test', 'Equivalent site origins did not normalize.');
+route_check(PagecoreRoutes::routeKey('/sample-site/%73earch/') === '/sample-site/search', 'Encoded and trailing-slash aliases did not normalize.');
 route_check(PagecoreRoutes::post('/news/', 'hello-world') === '/news/hello-world/', 'Missing post placeholder was not repaired.');
 route_check(PagecoreRoutes::post('/news/{slug}/', 'hello world') === '/news/hello%20world/', 'Post slug was not encoded consistently.');
 

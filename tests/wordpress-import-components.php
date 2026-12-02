@@ -28,6 +28,19 @@ file_put_contents($temp, "\xEF\xBB\xBF" . $sql);
 try {
     $streamed = PagecoreWordPressSqlDump::rowsFromFile($temp, array('wp_posts'), 4096);
     import_component_check(count($streamed['wp_posts']) === 1, 'BOM-prefixed dump did not stream.');
+    $wrapped = "/* " . str_repeat('text;', 1638) . " */\n"
+        . "INSERT INTO `ignored_table` VALUES ('" . str_repeat('unrelated;', 1024) . "');\n"
+        . "INSERT\nINTO `wp_posts`\nVALUES (1,'a;\nb'); "
+        . "insert into wp_posts values (2,'c'); # trailing comment\n";
+    file_put_contents($temp, $wrapped);
+    $streamed = PagecoreWordPressSqlDump::rowsFromFile($temp, array('wp_posts'), 4096);
+    import_component_check($streamed['wp_posts'] === array("1,'a;\nb'", "2,'c'"),
+        'Wrapped or adjacent statements were skipped or a quoted semicolon cut a tuple short.');
+    file_put_contents($temp, "INSERT INTO `wp_posts` SET ID=3;\n");
+    $unsupportedRejected = false;
+    try { PagecoreWordPressSqlDump::rowsFromFile($temp, array('wp_posts'), 4096); }
+    catch (RuntimeException $error) { $unsupportedRejected = str_contains($error->getMessage(), 'unsupported SQL INSERT format'); }
+    import_component_check($unsupportedRejected, 'Unsupported writes to a selected table were silently skipped.');
 } finally { unlink($temp); }
 
 // phpMyAdmin exports declare an explicit column list; positional readers still
@@ -35,7 +48,7 @@ try {
 $schemas = PagecoreWordPressSqlDump::wordPressSchemas('wp_');
 import_component_check($schemas['wp_posts'][20] === 'post_type' && $schemas['wp_posts'][4] === 'post_content',
     'Canonical wp_posts column order changed.');
-$declaredSql = "INSERT INTO `wp_posts` (`ID`, `post_type`, `post_title`, `post_content`) VALUES\n"
+$declaredSql = "INSERT INTO `wp_posts` (\n`ID`, `post_type`,\n `post_title`, `post_content`\n)\nVALUES\n"
     . "(7,'page','Kontakt','Body, with comma'),\n(8,'post','Wpis','Drugi');\n";
 $declaredRows = PagecoreWordPressSqlDump::rows($declaredSql, 'wp_posts', $schemas['wp_posts']);
 import_component_check(count($declaredRows) === 2, 'Column-list INSERT did not yield every tuple.');
@@ -114,7 +127,7 @@ $seen = array();
 import_component_check(PagecoreWordPressImportPolicy::uniqueSlug('same', $seen) === 'same'
     && PagecoreWordPressImportPolicy::uniqueSlug('same', $seen) === 'same-2', 'Duplicate slug planning changed.');
 import_component_check(PagecoreWordPressMenu\menu_internal_url('https://example.test/blog/news/?p=1#top', array('https://example.test')) === '/news/?p=1#top', 'Same-site menu URL was not normalized.');
-import_component_check(PagecoreWordPressMenu\imported_nav_items(array(), array(), array(), array(), array(), array(), '/post/{slug}/') === array(), 'Empty menu plan was not deterministic.');
+import_component_check(PagecoreWordPressMenu\imported_nav_items(array(), array(), array(), array(), array(), array(), array()) === array(), 'Empty menu plan was not deterministic.');
 
 /* ------------------------------------------- page-builder shortcode expansion */
 $builder = new PagecoreWordPressShortcodes('/uploads', array('3219' => '2019/11/anna.jpg'));

@@ -48,18 +48,26 @@ function finish_operation_child(array $worker) {
     return array($output, $errors);
 }
 
-function request_operation($configFile, $action, array $parameters, $method = 'POST', array $writeFailures = array()) {
+function start_operation_request($configFile, $action, array $parameters, $method = 'POST', array $writeFailures = array()) {
     $input = json_encode(array(
         'action' => $action, 'method' => $method, 'write_failures' => $writeFailures,
         'query' => $method === 'GET' ? $parameters : array(),
         'body' => $method === 'POST' ? $parameters : array(),
     ), JSON_THROW_ON_ERROR);
-    list($output, $errors) = finish_operation_child(start_operation_child('fixture-request', array($configFile), $input));
+    return start_operation_child('fixture-request', array($configFile), $input);
+}
+
+function finish_operation_request(array $worker) {
+    list($output, $errors) = finish_operation_child($worker);
     $statusOffset = strrpos($output, "\n");
     $response = json_decode(substr($output, 0, $statusOffset), true);
-    if (!is_array($response)) { throw new RuntimeException("Invalid fixture response for $action: " . $output . $errors); }
+    if (!is_array($response)) { throw new RuntimeException('Invalid fixture response: ' . $output . $errors); }
     clearstatcache(true);
     return array((int) substr($output, $statusOffset + 1), $response, $errors);
+}
+
+function request_operation($configFile, $action, array $parameters, $method = 'POST', array $writeFailures = array()) {
+    return finish_operation_request(start_operation_request($configFile, $action, $parameters, $method, $writeFailures));
 }
 
 $root = sys_get_temp_dir() . '/pagecore-operation-' . bin2hex(random_bytes(5));
@@ -135,12 +143,14 @@ cms_regenerate_indexes();
 $key = 'post:example';
 $publishedRevision = hash('sha256', $postData);
 list($status, $draftResponse) = request_operation($configFile, 'save-draft', array(
-    'key' => $key, 'revision' => 'missing', 'markdown' => 'A newer draft',
+    'key' => $key, 'revision' => 'missing', 'base_revision' => $publishedRevision, 'markdown' => 'A newer draft',
 ));
 $draftPath = cms_draft_path('post', 'example', true);
 $draftData = $draftPath ? file_get_contents($draftPath) : null;
 $draftRevision = $draftResponse['draft']['revision'] ?? '';
-check_operation($status === 200 && $draftData !== null && $draftRevision !== '', 'Saving a draft must return its revision.');
+check_operation($status === 200 && $draftData !== null && $draftRevision !== ''
+    && $draftResponse['draft']['base_revision'] === $publishedRevision && $draftResponse['draft']['markdown'] === 'A newer draft',
+    'Saving a draft must return its revision and captured published base without exposing the storage footer.');
 $publish = array('key' => $key, 'revision' => $publishedRevision, 'markdown' => 'Published changes', 'title' => 'This changes the posts index');
 list($status, ) = request_operation($configFile, 'publish', $publish + array('draft_revision' => 'missing'));
 check_operation($status === 409 && file_get_contents($postPath) === $postData && file_get_contents($draftPath) === $draftData,
@@ -201,6 +211,166 @@ check_operation($status === 200 && $sources === array('.drafts/posts/example.md'
     'The media impact endpoint must list featured images referenced by posts, pages and drafts.');
 list($status, ) = request_operation($configFile, 'delete-media', array('rel' => $rel, 'revision' => hash_file('sha256', $image)));
 check_operation($status === 409 && is_file($image), 'Ordinary deletion must preserve the featured image while content references it.');
+
+file_put_contents($postPath, $postData);
+unlink($draftPath);
+$reference = "![Cover][hero]\n\n[hero]: https://EXAMPLE.test:443/cms/media-file.php?view=1&path=$rel\n";
+file_put_contents($pagePath, $reference);
+list($status, $impact) = request_operation($configFile, 'media-impact', array('rel' => $rel), 'GET');
+check_operation($status === 200 && array_column($impact['references'], 'source') === array('pages/home/hero.md')
+    && str_contains(cms_render_markdown($reference), '<img src='), 'The endpoint must find the same reference-style image as the renderer.');
+list($status, ) = request_operation($configFile, 'delete-media', array('rel' => $rel, 'revision' => hash_file('sha256', $image)));
+check_operation($status === 409 && is_file($image), 'A reference-style image must prevent file deletion.');
+$backup = cms_backup('pages/home/hero', $reference);
+file_put_contents($pagePath, 'No image remains in the current page.');
+list($status, $impact) = request_operation($configFile, 'media-impact', array('rel' => $rel), 'GET');
+check_operation($status === 200 && array_column($impact['references'], 'type') === array('revision'),
+    'A reference in a restorable revision must still block deletion.');
+if ($backup !== false) { unlink($backup); }
+
+$healthyConfig = $GLOBALS['CMS_CONFIG'];
+$damagedPost = $content . '/posts/damaged.md';
+file_put_contents($damagedPost, str_replace('2026-08-01', "2026-08-\x0001", $postData));
+check_operation(cms_regenerate_indexes()['ok'] && array_column(cms_read_posts_cache(), 'slug') === array('example'),
+    'A damaged post date must leave the healthy record in the index.');
+check_operation(array_column(cms_scan_posts()['posts'], 'slug') === array('example'),
+    'A damaged post date must also leave the healthy record in the fallback scan.');
+unlink($damagedPost);
+cms_regenerate_indexes();
+
+$GLOBALS['CMS_CONFIG']['categories']['news'][0] = 'Renamed news';
+$GLOBALS['CMS_CONFIG']['date_months'] = array_fill(0, 12, 'localized');
+$cachedPost = cms_read_posts_cache()[0];
+$detailPost = cms_post('example');
+check_operation($cachedPost['category_label'] === $detailPost['category_label'] && $cachedPost['category_label'] === 'Renamed news'
+    && $cachedPost['date_display'] === $detailPost['date_display'] && $cachedPost['date_display'] === '1 localized 2026',
+    'A warm list and the detail must use the current category label and date format.');
+$GLOBALS['CMS_CONFIG']['categories'] = array('other' => array('Other', '/other/'));
+check_operation(cms_read_posts_cache() === false && cms_scan_posts()['posts'] === array(),
+    'Changing category membership must invalidate an old index and recheck post eligibility.');
+$GLOBALS['CMS_CONFIG'] = $healthyConfig;
+
+$GLOBALS['CMS_CONFIG']['site_url'] = 'https://example.test/installation';
+$GLOBALS['CMS_CONFIG']['post_url'] = 'https://EXAMPLE.test:443/post/{slug}/';
+$GLOBALS['CMS_CONFIG']['categories']['news'][1] = 'https://example.test/news/';
+$GLOBALS['CMS_CONFIG']['categories']['external'] = array('External', 'https://external.test/news/');
+$GLOBALS['CMS_CONFIG']['sitemap_extra_routes'] = array('/news/');
+$sitemapResult = cms_regenerate_indexes();
+$sitemap = (string) file_get_contents($root . '/generated/sitemap.xml');
+check_operation($sitemapResult['ok'] && str_contains($sitemap, '<loc>https://example.test/post/example/</loc>')
+    && substr_count($sitemap, '<loc>https://example.test/news/</loc>') === 1
+    && !str_contains($sitemap, 'external.test') && !str_contains($sitemap, '/installation/'),
+    'The sitemap must normalize same-site absolute and root-relative routes, deduplicate them, and skip external URLs.');
+$GLOBALS['CMS_CONFIG'] = $healthyConfig;
+
+$GLOBALS['CMS_CONFIG']['base_url'] = '/';
+$GLOBALS['CMS_CONFIG']['sitemap_extra_routes'] = array('/search/');
+$GLOBALS['CMS_CONFIG']['search_pages'] = array(
+    '/first/' => array('First', 'Page', 'home/first'), '/second/' => array('Second', 'Page', 'home/second'),
+    '/third/' => array('Third', 'Page', 'home/third'), '/fourth/' => array('Fourth', 'Page', 'home/fourth'),
+    '/fifth/' => array('Fifth', 'Page', 'home/fifth'),
+);
+file_put_contents($configFile, '<?php return ' . var_export($GLOBALS['CMS_CONFIG'], true) . ';');
+$pagePublish = static function ($key, $title, $revision) use ($configFile) {
+    return request_operation($configFile, 'publish', array('key' => $key, 'title' => $title, 'markdown' => "Page body\n", 'revision' => $revision));
+};
+$authoredNav = array(array('label' => 'Custom first page', 'url' => '/first/', 'children' => array()));
+check_operation(cms_write_nav_json(json_encode($authoredNav)), 'Could not initialize the authored navigation.');
+list($status, $firstPage) = $pagePublish('home/first', 'Search', 'missing');
+check_operation($status === 200 && ($firstPage['url'] ?? null) === '/search-2/' && cms_page_source_url('/search/') === null,
+    'A root-based page alias must use URL separators and leave a configured search route available.');
+$legacyNav = $authoredNav;
+$legacyNav[0]['url'] = '/search-2/';
+file_put_contents(cms_nav_file(), json_encode($legacyNav));
+list($status, ) = request_operation($configFile, 'save-nav', array(
+    'revision' => cms_content_revision(cms_nav_file()), 'json' => cms_nav_json(),
+));
+check_operation($status === 200 && json_decode(file_get_contents(cms_nav_file()), true) === $authoredNav,
+    'Saving navigation after a rename must keep its authored source URL and custom label.');
+
+list($status, $firstPage) = $pagePublish('home/first', 'Alpha', $firstPage['revision']);
+check_operation($status === 200 && ($firstPage['url'] ?? null) === '/alpha/' && (cms_nav_items()[0] ?? null)
+    === array('label' => 'Custom first page', 'url' => '/alpha/', 'children' => array()),
+    'Navigation must resolve the latest page alias without changing its custom label.');
+list($status, $firstPage) = $pagePublish('home/first', 'Beta', $firstPage['revision']);
+check_operation($status === 200 && ($firstPage['url'] ?? null) === '/beta/', 'Changing the first alias must preserve its source route.');
+list($status, $secondPage) = $pagePublish('home/second', 'Alpha', 'missing');
+check_operation($status === 200 && ($secondPage['url'] ?? null) === '/alpha/', 'The second page did not take the available former alias.');
+$alphaRevision = null;
+foreach (cms_revisions('pages/home/first') as $revision) {
+    $previous = cms_parse_front_matter_detailed(file_get_contents(cms_revision_path($revision['id'])));
+    if (($previous['meta']['title'] ?? null) === 'Alpha') { $alphaRevision = $revision['id']; break; }
+}
+list($status, $restoredPage) = request_operation($configFile, 'restore', array(
+    'key' => 'home/first', 'expected_revision' => $firstPage['revision'], 'revision' => $alphaRevision ?? '',
+));
+check_operation($status === 200 && ($restoredPage['url'] ?? null) === '/alpha-2/'
+    && cms_page_source_url('/alpha') === '/second/' && cms_page_source_url('/alpha-2/') === '/first/',
+    'Restoring a conflicting alias must allocate a valid distinct URL and keep both pages reachable.');
+list($status, $secondPage) = $pagePublish('home/second', 'First', $secondPage['revision']);
+check_operation($status === 200 && ($secondPage['url'] ?? null) === '/first-2/',
+    'Renaming a page must reserve the source routes of previously renamed pages.');
+list($status, ) = request_operation($configFile, 'create-region', array(
+    'key' => 'home/fifth', 'revision' => 'missing',
+    'markdown' => "---\ntitle: Fifth article\nurl: /alpha-2/\n---\nBody\n",
+));
+check_operation($status === 200 && cms_page_meta('home/fifth')['url'] === '/fifth-article/'
+    && cms_page_source_url('/alpha-2/') === '/first/', 'Creating a configured region must also validate the supplied alias.');
+list($status, ) = request_operation($configFile, 'delete-page', array(
+    'key' => 'home/first', 'revision' => $restoredPage['revision'],
+), 'POST', array('sitemap.xml'));
+check_operation($status === 500 && cms_page_source_url('/alpha-2/') === '/first/',
+    'A failed page deletion must roll back without releasing the original alias.');
+
+$pageWorkers = cms_with_resource_lock('generated-indexes', function () use ($configFile, $content) {
+    $workers = array();
+    $keys = array('home/third', 'home/fourth');
+    foreach ($keys as $pageKey) {
+        $workers[] = start_operation_request($configFile, 'publish', array(
+            'key' => $pageKey, 'title' => 'Concurrent alias', 'markdown' => 'Body', 'revision' => 'missing',
+        ));
+    }
+    // Both workers hold their page lock, one waiting on the index lock and the other on route allocation.
+    $deadline = microtime(true) + 10;
+    do {
+        $waiting = 0;
+        foreach ($keys as $pageKey) {
+            $lock = $content . '/.locks/' . hash('sha256', 'pages/' . $pageKey) . '.lock';
+            $handle = @fopen($lock, 'r+');
+            if ($handle === false) { continue; }
+            if (!flock($handle, LOCK_EX | LOCK_NB)) { $waiting++; }
+            fclose($handle);
+        }
+        if ($waiting === count($keys)) { break; }
+        usleep(10000);
+        clearstatcache();
+    } while (microtime(true) < $deadline);
+    check_operation($waiting === count($keys), 'Both publishes must hold their individual page locks before the barrier releases.');
+    return $workers;
+});
+$aliases = array();
+foreach ($pageWorkers as $worker) {
+    list($status, $payload) = finish_operation_request($worker);
+    check_operation($status === 200, 'A parallel page publish failed.');
+    $aliases[] = $payload['url'] ?? '';
+}
+sort($aliases);
+check_operation($aliases === array('/concurrent-alias-2/', '/concurrent-alias/'), 'Parallel publishes must allocate distinct aliases.');
+
+$GLOBALS['CMS_CONFIG'] = $healthyConfig;
+file_put_contents($configFile, '<?php return ' . var_export($GLOBALS['CMS_CONFIG'], true) . ';');
+$statisticsFile = $content . '/posts/example.readers.jsonl';
+file_put_contents($statisticsFile, "{}\n");
+list($status, ) = request_operation($configFile, 'delete-post', array('slug' => 'example', 'revision' => cms_content_revision($postPath)));
+check_operation($status === 200 && !is_file($postPath) && is_file($statisticsFile), 'Deleting the fixture post must preserve reader history.');
+list($status, $recreated) = request_operation($configFile, 'create-post', array('title' => 'Example', 'category' => 'news'));
+check_operation($status === 200 && ($recreated['slug'] ?? null) === 'example-2'
+    && !is_file($content . '/posts/example-2.readers.jsonl') && cms_revisions('posts/example-2') === array()
+    && cms_revisions('posts/example') !== array(), 'A new post must own a new slug while the deleted article retains its history.');
+file_put_contents($content . '/posts/statistics-only.readers.jsonl', "{}\n");
+check_operation(cms_slugify('Statistics only') === 'statistics-only-2', 'A retained reader sidecar alone must reserve its prior slug.');
+$retained = cms_backup('posts/backup-only', $postData);
+check_operation($retained !== false && cms_slugify('Backup only') === 'backup-only-2', 'A retained revision alone must reserve its prior slug.');
 
 $it = new RecursiveIteratorIterator(
     new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),

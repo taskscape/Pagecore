@@ -27,12 +27,12 @@ function installer_site($root, $oldCommit) {
 }
 
 /** Build the published archive; $engineSource lets a test ship a broken engine. */
-function installer_archive($root, $name, $newCommit, $engineSource, $moduleSource = "<?php\nfinal class Sample { const V = 'new'; }\n") {
+function installer_archive($root, $name, $newCommit, $engineSource, $moduleSource = "<?php\nfinal class Sample { const V = 'new'; }\n", $version = '2.50.1', $time = '2026-09-06T11:02:44Z') {
     $files = array(
         'cms/engine.php' => $engineSource,
         'cms/modules/sample.php' => $moduleSource,
-        'cms/build.json' => installer_stamp('2.50.1', $newCommit, '2026-09-06T11:02:44Z'),
-        'VERSION' => "2.50.1\n",
+        'cms/build.json' => installer_stamp($version, $newCommit, $time),
+        'VERSION' => $version . "\n",
     );
     $entries = array();
     foreach ($files as $path => $contents) { $entries[] = array('path' => $path, 'sha256' => hash('sha256', $contents)); }
@@ -40,18 +40,18 @@ function installer_archive($root, $name, $newCommit, $engineSource, $moduleSourc
     $zip = new ZipArchive();
     $zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE);
     foreach ($files as $entry => $contents) { $zip->addFromString($entry, $contents); }
-    $zip->addFromString('manifest.json', json_encode(array('schema' => 1, 'version' => '2.50.1', 'commit' => $newCommit, 'files' => $entries)));
+    $zip->addFromString('manifest.json', json_encode(array('schema' => 1, 'version' => $version, 'commit' => $newCommit, 'files' => $entries)));
     $zip->close();
     return $path;
 }
 
-function installer_feed($archivePath, $archiveUrl, $newCommit, $hosts, $digestOverride = null) {
+function installer_feed($archivePath, $archiveUrl, $newCommit, $hosts, $digestOverride = null, $version = '2.50.1', $time = '2026-09-06T11:02:44Z') {
     return PagecoreUpdatePolicy::normalizeFeed(array(
         'schema' => 1,
         'channel' => 'main',
-        'version' => '2.50.1',
+        'version' => $version,
         'commit' => $newCommit,
-        'commit_time' => '2026-09-06T11:02:44Z',
+        'commit_time' => $time,
         'archive_url' => $archiveUrl,
         'archive_sha256' => $digestOverride === null ? hash_file('sha256', $archivePath) : $digestOverride,
         'archive_bytes' => max(10240, (int) filesize($archivePath)),
@@ -83,6 +83,42 @@ function installer_make($site, $root, $archivePath, $hosts, $apply = true, $opti
         'allowed_hosts' => $hosts,
         'transport' => installer_transport($archivePath, $hosts),
     ), $options));
+}
+
+function installer_child(array $arguments, array $environmentOverrides = array()) {
+    $environment = null;
+    if ($environmentOverrides) {
+        $environment = getenv();
+        foreach ($environmentOverrides as $name => $value) {
+            if ($value === null) { unset($environment[$name]); }
+            else { $environment[$name] = $value; }
+        }
+    }
+    $pipes = array();
+    $process = proc_open(array_merge(array(PHP_BINARY), $arguments),
+        array(1 => array('pipe', 'w'), 2 => array('pipe', 'w')), $pipes, null, $environment);
+    if (!is_resource($process)) { return array(-1, 'Could not start PHP.'); }
+    $output = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    return array(proc_close($process), $output);
+}
+
+if (($argv[1] ?? '') === '--interrupt-swap') {
+    $root = $argv[2];
+    $afterRename = (int) $argv[3];
+    $site = $root . '/site';
+    $archive = $root . '/release.zip';
+    $renameCount = 0;
+    $rename = function ($source, $destination) use (&$renameCount, $afterRename) {
+        $success = rename($source, $destination);
+        if ($success && ++$renameCount === $afterRename) { exit(77); }
+        return $success;
+    };
+    $installer = installer_make($site, $root, $archive, $hosts, true, array('rename_directory' => $rename));
+    $outcome = $installer->apply(installer_feed($archive, $archiveUrl, $newCommit, $hosts));
+    fwrite(STDERR, 'Expected simulated interruption: ' . $outcome->message);
+    exit(1);
 }
 
 if (in_array('--archive-preflight', $argv, true)) {
@@ -123,7 +159,7 @@ $feed = installer_feed($archive, $archiveUrl, $newCommit, $hosts);
 $installed = PagecoreUpdatePolicy::normalizeBuild(json_decode(file_get_contents($site . '/cms/build.json'), true));
 
 installer_check($feed !== null && $installed !== null, 'The test fixtures did not normalize.');
-$outcome = installer_make($site, $root, $archive, $hosts)->apply($feed, $installed);
+$outcome = installer_make($site, $root, $archive, $hosts)->apply($feed);
 installer_check($outcome->ok && $outcome->status === 'applied', 'A valid update did not apply: ' . $outcome->message);
 installer_check(strpos((string) file_get_contents($site . '/cms/engine.php'), 'new engine') !== false, 'The engine was not replaced.');
 installer_check(strpos((string) file_get_contents($site . '/cms/modules/sample.php'), "'new'") !== false, 'A nested module was not replaced.');
@@ -137,6 +173,127 @@ installer_check(!PagecoreUpdateState::maintenanceActive($root . '/private/state'
 $snapshots = installer_make($site, $root, $archive, $hosts)->snapshots();
 installer_check(count($snapshots) === 1 && $snapshots[0]['version'] === '2.49.0', 'A rollback snapshot of the previous engine was not kept.');
 installer_check(strpos((string) file_get_contents($snapshots[0]['path'] . '/engine.php'), 'old engine') !== false, 'The snapshot does not hold the previous engine.');
+PagecoreUpdateFiles::removeTree($root);
+
+/* ---------------------------------------- a stale decision cannot downgrade */
+mkdir($root, 0700, true);
+$site = installer_site($root, $oldCommit);
+$archive = installer_archive($root, 'older.zip', $newCommit, $goodEngine);
+$older = installer_feed($archive, $archiveUrl, $newCommit, $hosts);
+$latestCommit = str_repeat('c', 40);
+$latestTime = '2026-09-07T06:22:11Z';
+$latestArchive = installer_archive($root, 'latest.zip', $latestCommit, str_replace('2.50.1', '2.50.2', $goodEngine),
+    '<?php final class Sample { const V = "latest"; }', '2.50.2', $latestTime);
+$latest = installer_feed($latestArchive, $archiveUrl, $latestCommit, $hosts, null, '2.50.2', $latestTime);
+$environment = array('unattended' => true, 'allow_downgrade' => false);
+installer_check(PagecoreUpdatePolicy::decide($installed, $older, $environment)['decision'] === 'available',
+    'The older pending request did not start with an eligible build.');
+$installer = installer_make($site, $root, $latestArchive, $hosts);
+installer_check($installer->apply($latest, $environment)->ok, 'The newer request did not apply.');
+$result = installer_make($site, $root, $archive, $hosts)->apply($older, $environment);
+installer_check($result->status === 'blocked' && $result->stage === 'policy' && str_starts_with($result->from, '2.50.2'),
+    'A delayed request did not reevaluate the installed build.');
+installer_check($installer->apply($latest, $environment)->status === 'up_to_date', 'A duplicate build update did not become a no-op.');
+installer_check(PagecoreUpdatePolicy::readInstalledBuild($site . '/cms')['commit'] === $latestCommit,
+    'The delayed request replaced the newer engine.');
+installer_check(count($installer->snapshots()) === 1 && $installer->snapshots()[0]['version'] === '2.49.0',
+    'Rejected or duplicate releases created additional snapshots.');
+PagecoreUpdateFiles::removeTree($root);
+
+/* ----------------------------------------- process termination during swap */
+foreach (array(array(1, false), array(2, false), array(2, true)) as list($afterRename, $recordCommitted)) {
+    mkdir($root, 0700, true);
+    $site = installer_site($root, $oldCommit);
+    $archive = installer_archive($root, 'release.zip', $newCommit, $goodEngine);
+    $state = $root . '/private/state';
+    $launcher = $site . PagecoreUpdateRecovery::LAUNCHER;
+    list($status, $output) = installer_child(array(__FILE__, '--interrupt-swap', $root, (string) $afterRename));
+    installer_check($status === 77, 'The update did not reach the simulated interruption: ' . $output);
+    clearstatcache(true);
+    installer_check(is_file($launcher) && is_file($site . '/cms/engine.php') === ($afterRename === 2),
+        'The interrupted fixture did not leave the intended engine state.');
+    installer_check(PagecoreUpdateState::maintenanceActive($state, time() + PagecoreUpdateState::MAINTENANCE_SECONDS + 1),
+        'An interrupted swap stopped reporting maintenance before recovery.');
+
+    $lock = PagecoreUpdateState::lock($state);
+    list($status, $output) = installer_child(array($launcher, '--recover'));
+    installer_check($status === 1 && str_contains($output, 'active update'), 'The recovery launcher ignored the live update lock.');
+    if ($recordCommitted) {
+        // Model termination after verification was written but before cleanup started.
+        $retired = glob($site . '/cms.old-*');
+        $identifier = basename($retired[0]);
+        installer_check(PagecoreUpdateRecovery::writeJournal($state, substr($identifier, strlen('cms.old-')), 'committed'),
+            'The test could not record the successful verification.');
+        installer_check(is_file(PagecoreUpdateState::maintenancePath($state)) && !PagecoreUpdateState::maintenanceActive($state),
+            'Committed cleanup kept admin writes blocked while the old marker remained.');
+    }
+    PagecoreUpdateState::unlock($lock);
+
+    list($status, $output) = installer_child(array($launcher, '--recover'));
+    $expectedVersion = $recordCommitted ? '2.50.1' : '2.49.0';
+    installer_check($status === 0, 'Standalone recovery failed: ' . $output);
+    installer_check(!PagecoreUpdateState::maintenanceActive($state) && glob($site . '/cms.*') === array(),
+        'Recovery left temporary directories or a maintenance marker.');
+    installer_check(PagecoreUpdatePolicy::readInstalledBuild($site . '/cms')['version'] === $expectedVersion,
+        'Recovery did not leave the intended engine live.');
+    $snapshots = installer_make($site, $root, $archive, $hosts)->snapshots();
+    installer_check(count($snapshots) === 1 && is_file($snapshots[0]['path'] . '/engine.php'),
+        'Recovery lost the pre-update snapshot.');
+
+    file_put_contents($site . '/cms/update-cli.php', '<?php require ' . var_export(dirname(__DIR__) . '/cms/modules/update-recovery.php', true)
+        . '; echo getenv("PAGECORE_DOCUMENT_ROOT");');
+    list($status, $output) = installer_child(array($launcher), array('PAGECORE_DOCUMENT_ROOT' => null));
+    installer_check($status === 0 && $output === realpath($site), 'The stable launcher did not default the CLI document root: ' . $output);
+    list($status, $output) = installer_child(array($launcher), array('PAGECORE_DOCUMENT_ROOT' => $root));
+    installer_check($status === 0 && $output === $root, 'The stable launcher changed the specified CLI document root: ' . $output);
+    PagecoreUpdateFiles::removeTree($root);
+}
+
+/* --------------------------------------- deferred cleanup permits mutations */
+mkdir($root, 0700, true);
+$site = installer_site($root, $oldCommit);
+$archive = installer_archive($root, 'release.zip', $newCommit, $goodEngine);
+$state = $root . '/private/state';
+$marker = PagecoreUpdateState::maintenancePath($state);
+$rename = function ($source, $destination) use ($site, $marker) {
+    $success = rename($source, $destination);
+    if ($success && $destination === $site . '/cms' && str_starts_with(basename($source), 'cms.new-')) {
+        // A directory at the old marker path makes its removal fail across platforms.
+        unlink($marker);
+        mkdir($marker);
+    }
+    return $success;
+};
+$installer = installer_make($site, $root, $archive, $hosts, true, array('rename_directory' => $rename));
+$outcome = $installer->apply(installer_feed($archive, $archiveUrl, $newCommit, $hosts));
+installer_check($outcome->ok && PagecoreUpdateRecovery::pending($state) && !PagecoreUpdateState::maintenanceActive($state),
+    'Failed committed cleanup should retain its journal and allow edits.');
+installer_check(PagecoreUpdatePolicy::readInstalledBuild($site . '/cms')['commit'] === $newCommit,
+    'Failed committed cleanup reverted the verified engine.');
+rmdir($marker);
+list($status, $output) = installer_child(array($site . PagecoreUpdateRecovery::LAUNCHER, '--recover'));
+installer_check($status === 0 && !PagecoreUpdateRecovery::pending($state), 'The launcher failed to retry committed cleanup: ' . $output);
+PagecoreUpdateFiles::removeTree($root);
+
+/* ------------------------------------------ deployment CLI configuration */
+mkdir($root, 0700, true);
+$site = installer_site($root, $oldCommit);
+$repo = dirname(__DIR__);
+$config = $root . '/config.php';
+$template = $root . '/config-template.php';
+copy($repo . '/deployment/pagecore-config.php.example', $template);
+$configSource = '<?php $config = require ' . var_export($template, true) . '; '
+    . '$config["uploads_url"] = "/uploads"; $config["max_template_files"] = 200; '
+    . '$config["password_hash"] = password_hash("test-only password", PASSWORD_BCRYPT); ';
+$environment = array('PAGECORE_CONFIG' => $config, 'PAGECORE_DOCUMENT_ROOT' => $site);
+$cli = array($repo . '/cms/update-cli.php', '--prepare-recovery');
+file_put_contents($config, $configSource . '$config["update_channel"] = "off"; return $config;');
+list($status, $output) = installer_child($cli, $environment);
+installer_check($status === 2 && str_contains($output, 'enabled update channel') && !is_file($site . PagecoreUpdateRecovery::LAUNCHER),
+    'Preparing recovery with updates switched off should report failure: ' . $output);
+file_put_contents($config, $configSource . '$config["update_apply"] = true; return $config;');
+list($status, $output) = installer_child($cli, $environment);
+installer_check($status === 0 && is_file($site . PagecoreUpdateRecovery::LAUNCHER), 'The documented preparation failed: ' . $output);
 PagecoreUpdateFiles::removeTree($root);
 
 /* ------------------------------------------------ checksum mismatch aborts */
@@ -217,12 +374,16 @@ $site = installer_site($root, $oldCommit);
 $archive = installer_archive($root, 'release.zip', $newCommit, $goodEngine);
 $feed = installer_feed($archive, $archiveUrl, $newCommit, $hosts);
 
+$installer = installer_make($site, $root, $archive, $hosts);
+installer_check(!$installer->isCheckout() && $installer->prepareRecovery()
+    && is_file($site . PagecoreUpdateRecovery::LAUNCHER), 'The stable launcher could not be prepared before an apply.');
 $outcome = installer_make($site, $root, $archive, $hosts, false)->apply($feed, $installed);
 installer_check(!$outcome->ok && $outcome->status === 'blocked', 'An update ran while update_apply was disabled.');
 installer_check(strpos((string) file_get_contents($site . '/cms/engine.php'), 'old engine') !== false, 'A disabled instance still modified its engine.');
 
 $lock = PagecoreUpdateState::lock($root . '/private/state');
 installer_check($lock !== null, 'The update lock could not be taken.');
+installer_check(!$installer->prepareRecovery(), 'Launcher preparation ignored the apply lock.');
 $outcome = installer_make($site, $root, $archive, $hosts)->apply($feed, $installed);
 installer_check(!$outcome->ok && $outcome->status === 'busy', 'A second concurrent update was not refused.');
 PagecoreUpdateState::unlock($lock);

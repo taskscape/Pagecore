@@ -33,13 +33,15 @@ final class PagecoreTemplateDiscovery {
                     $filesSeen++;
                     if ($filesSeen > $limit) { break; }
                     if ($relative === null) { continue; }
-                    $signature = $file->getMTime() . ':' . $file->getSize();
-                    if (isset($cachedEntries[$relative]['signature']) && $cachedEntries[$relative]['signature'] === $signature) {
-                        $fileKeys = isset($cachedEntries[$relative]['keys']) && is_array($cachedEntries[$relative]['keys']) ? $cachedEntries[$relative]['keys'] : array();
+                    $source = file_get_contents($file->getPathname());
+                    if ($source === false) { $diagnostics[] = 'unreadable template: ' . $relative; continue; }
+                    $signature = hash('sha256', $source);
+                    $cachedEntry = $cachedEntries[$relative] ?? null;
+                    if (is_array($cachedEntry) && ($cachedEntry['signature'] ?? null) === $signature
+                        && is_array($cachedEntry['keys'] ?? null)) {
+                        $fileKeys = $cachedEntry['keys'];
                     } else {
-                        $source = file_get_contents($file->getPathname());
-                        if ($source === false) { $diagnostics[] = 'unreadable template: ' . $relative; continue; }
-                        $fileKeys = self::keys((string) $source);
+                        $fileKeys = self::keys($source);
                     }
                     $entries[$relative] = array('signature' => $signature, 'keys' => $fileKeys);
                     foreach ($fileKeys as $key) { $keys[$key] = true; }

@@ -6,26 +6,6 @@ function menu_internal_url($url, array $siteUrls) {
     return \PagecoreWordPressImportPolicy::internalUrl($url, $siteUrls);
 }
 
-/** Published page/post records used to resolve WordPress menu object links. */
-function menu_content_objects(array $postRows, $postUrl) {
-    $objects = array();
-    foreach ($postRows as $r) {
-        $f = sql_fields($r);
-        if (count($f) < 21) { continue; }
-        $type = sql_val($f[20]);
-        if ($type !== 'post' && $type !== 'page') { continue; }
-        if (sql_val($f[7]) !== 'publish') { continue; }
-        $id = (string) sql_val($f[0]);
-        $slug = trim((string) sql_val($f[11]));
-        if ($slug === '') { continue; }
-        $objects[$id] = array(
-            'title' => (string) sql_val($f[5]),
-            'url' => $type === 'post' ? str_replace('{slug}', $slug, $postUrl) : '/' . $slug . '/',
-        );
-    }
-    return $objects;
-}
-
 /** Find the nav-menu term assigned to the active theme's primary location. */
 function primary_menu_term_id(array $options) {
     $stylesheet = isset($options['stylesheet']) ? trim((string) $options['stylesheet']) : '';
@@ -47,7 +27,7 @@ function primary_menu_term_id(array $options) {
 
 /** Convert the selected WordPress nav_menu into Pagecore's nested nav.json shape. */
 function imported_nav_items(array $postRows, array $meta, array $rel, array $tt, array $terms,
-                            array $options, $postUrl, &$menuLabel = '') {
+                            array $options, array $objects, &$menuLabel = '') {
     $menuPosts = array();
     foreach ($postRows as $r) {
         $f = sql_fields($r);
@@ -78,7 +58,6 @@ function imported_nav_items(array $postRows, array $meta, array $rel, array $tt,
     }
     $menuLabel = isset($terms[$selected]) ? $terms[$selected][0] : $selected;
 
-    $objects = menu_content_objects($postRows, $postUrl);
     $siteUrls = array();
     foreach (array('home', 'siteurl') as $key) { if (!empty($options[$key])) { $siteUrls[] = $options[$key]; } }
     $items = array();

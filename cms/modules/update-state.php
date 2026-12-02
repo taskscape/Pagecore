@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/json-policy.php';
 require_once __DIR__ . '/operational-boundary.php';
+require_once __DIR__ . '/update-recovery.php';
 
 /**
  * Persistent update state: the cached availability check, the exclusive lock
@@ -75,19 +76,12 @@ final class PagecoreUpdateState {
     /** Non-blocking exclusive lock. Returns a handle, or null when already held. */
     public static function lock($stateDirectory) {
         if (!self::ensureDirectory($stateDirectory)) { return null; }
-        $handle = @fopen(self::lockPath($stateDirectory), 'c+b');
-        if (!$handle) { return null; }
-        if (!flock($handle, LOCK_EX | LOCK_NB)) {
-            fclose($handle);
-            return null;
-        }
-        return $handle;
+        return PagecoreUpdateRecovery::lock(rtrim((string) $stateDirectory, '/\\'));
     }
 
     public static function unlock($handle) {
         if (!is_resource($handle)) { return; }
-        flock($handle, LOCK_UN);
-        fclose($handle);
+        PagecoreUpdateRecovery::unlock($handle);
     }
 
     public static function setMaintenance($stateDirectory, $identifier, $now = null) {
@@ -108,10 +102,12 @@ final class PagecoreUpdateState {
     }
 
     /**
-     * True while a swap is in progress. The window expires on its own so a
-     * crashed update cannot leave the admin panel permanently unavailable.
+     * An unverified swap stays in maintenance until recovered. Once the live
+     * engine is committed, cleanup can be deferred while the CMS serves edits.
      */
     public static function maintenanceActive($stateDirectory, $now = null) {
+        $swap = PagecoreUpdateRecovery::maintenanceState(rtrim((string) $stateDirectory, '/\\'));
+        if ($swap !== null) { return $swap; }
         $path = self::maintenancePath($stateDirectory);
         if (!is_file($path)) { return false; }
         $now = $now === null ? time() : (int) $now;

@@ -2,7 +2,7 @@
 /**
  * Command-line update entry, for cron jobs that can run PHP directly.
  *
- *   /usr/local/bin/php /home/USER/public_html/cms/update-cli.php
+ *   PAGECORE_DOCUMENT_ROOT=/home/USER/public_html /usr/local/bin/php /home/USER/public_html/cms/update-cli.php
  *
  * No key is required: the ability to run this file already implies filesystem
  * access. Set PAGECORE_CONFIG, and PAGECORE_DOCUMENT_ROOT where the
@@ -15,7 +15,7 @@ if (PHP_SAPI !== 'cli') {
     exit;
 }
 
-$options = getopt('', array('check', 'quiet'));
+$options = getopt('', array('check', 'quiet', 'prepare-recovery'));
 $checkOnly = array_key_exists('check', $options);
 $quiet = array_key_exists('quiet', $options);
 
@@ -32,7 +32,20 @@ function cms_update_cli_write($line, $quiet) {
 }
 
 if (!cms_update_enabled()) {
+    if (array_key_exists('prepare-recovery', $options)) {
+        fwrite(STDERR, 'PageCore recovery preparation requires an enabled update channel.' . PHP_EOL);
+        exit(2);
+    }
     cms_update_cli_write('Updates are switched off for this instance.', $quiet);
+    exit(0);
+}
+
+if (array_key_exists('prepare-recovery', $options)) {
+    if (!cms_update_installer()->prepareRecovery()) {
+        fwrite(STDERR, 'PageCore could not prepare the recovery launcher. Enable updates for a writable installation and retry when no update is running.' . PHP_EOL);
+        exit(1);
+    }
+    cms_update_cli_write('Prepared the site-root ' . ltrim(PagecoreUpdateRecovery::LAUNCHER, '/') . ' launcher.', $quiet);
     exit(0);
 }
 

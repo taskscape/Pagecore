@@ -16,6 +16,8 @@ try {
     $manifest = PagecoreContentCache::manifestJson(PagecoreContentCache::manifest($posts), $index);
     content_cache_check($manifest !== false && PagecoreContentCache::manifestMatches($manifest, $index, $posts), 'Fresh post manifest did not match.');
     content_cache_check(!PagecoreContentCache::manifestMatches($manifest, '[{"title":"Other"}]', $posts), 'A mismatched index payload was treated as fresh.');
+    content_cache_check(!PagecoreContentCache::manifestMatches($manifest, $index, $posts, 'categories-changed'),
+        'A changed parsing context was treated as fresh.');
     $originalTime = filemtime($post);
     $originalSize = filesize($post);
     file_put_contents($post, "---\ntitle: Other\n---\nBody\n");

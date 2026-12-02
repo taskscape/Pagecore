@@ -42,7 +42,7 @@ if (-not $phpExe) {
 }
 
 # --- Validate configuration file ---
-if (-not (Test-Path $ConfigPath)) {
+if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
     Write-Error "Configuration file not found at: $ConfigPath"
     exit 1
 }
@@ -59,7 +59,7 @@ $confirm  = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr2)
 [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr1)
 [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr2)
 
-if ($password -ne $confirm) {
+if ($password -cne $confirm) {
     Write-Error 'Passwords do not match.'
     exit 1
 }
@@ -69,37 +69,48 @@ if ($password.Length -lt 8) {
     exit 1
 }
 
-# --- Generate password hash using PHP ---
-$escapedPassword = $password.Replace("'", "\'")
-$hashCommand = "echo password_hash('$escapedPassword', PASSWORD_BCRYPT);"
-$newHash = & $phpExe -r $hashCommand
+# Send only ASCII over stdin, including when Windows PowerShell uses ASCII
+# for native pipelines. PHP receives the exact UTF-8 bytes entered by the user.
+$encodedPassword = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($password))
+$hashCommand = @'
+$password = base64_decode(trim(stream_get_contents(STDIN)), true);
+if ($password === false) { exit(1); }
+$hash = password_hash($password, PASSWORD_BCRYPT);
+if (!password_verify($password, $hash)) { exit(1); }
+echo $hash;
+'@
+$newHash = $encodedPassword | & $phpExe -r $hashCommand
+$password = $confirm = $encodedPassword = $null
 
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($newHash)) {
+if ($LASTEXITCODE -ne 0 -or $newHash -cnotmatch '^\$2y\$\d{2}\$[./A-Za-z0-9]{53}$') {
     Write-Error 'Failed to generate password hash using PHP.'
     exit 1
 }
 
-# --- Update configuration file ---
-$backupPath = "$ConfigPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-Copy-Item -Path $ConfigPath -Destination $backupPath
-
+$ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).ProviderPath
+$temporary = Join-Path (Split-Path -Parent $ConfigPath) ".pagecore-config-$([Guid]::NewGuid().ToString('N')).php"
+$backupPath = "$ConfigPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmssfff').php"
 try {
-    $content = Get-Content -Path $ConfigPath -Raw
-    $pattern = "('password_hash'\s*=>\s*')[^']*(')"
-    $replacement = "`$1$newHash`$2"
-    $updatedContent = [regex]::Replace($content, $pattern, $replacement)
-
-    if ($updatedContent -eq $content) {
-        Write-Error "Could not find 'password_hash' entry in $ConfigPath."
-        exit 1
+    $content = [IO.File]::ReadAllText($ConfigPath)
+    $pattern = [regex]"('password_hash'\s*=>\s*')[^']*(')"
+    if ($pattern.Matches($content).Count -ne 1) {
+        throw "Expected one 'password_hash' entry in $ConfigPath."
     }
 
-    Set-Content -Path $ConfigPath -Value $updatedContent -NoNewline -Encoding UTF8
+    $literalHash = [Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        $match.Groups[1].Value + $newHash + $match.Groups[2].Value
+    }
+    $updatedContent = $pattern.Replace($content, $literalHash)
+    [IO.File]::WriteAllText($temporary, $updatedContent, (New-Object Text.UTF8Encoding($false)))
+    $lint = & $phpExe -l $temporary
+    if ($LASTEXITCODE -ne 0) { throw "Generated configuration failed PHP lint. $lint" }
+    [IO.File]::Replace($temporary, $ConfigPath, $backupPath)
     Write-Host "Admin password updated successfully in $ConfigPath"
     Write-Host "Backup saved to: $backupPath"
 } catch {
-    # Restore backup on failure
-    Copy-Item -Path $backupPath -Destination $ConfigPath -Force
     Write-Error "Failed to update configuration: $_"
     exit 1
+} finally {
+    if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
 }

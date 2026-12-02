@@ -111,25 +111,32 @@ in `docs/auto-update.md`; the operational summary is:
   explains but never writes to `cms/`, and the update page prints the manual
   commands instead of a button. Turn it on only when the PHP worker may replace
   its own code, and prefer the CLI cron entry below if that trade is unwelcome.
-- An update replaces `cms/` only. Content, uploads, backups, configuration, and
+- An update replaces `cms/` and maintains a site-root recovery launcher. Content, uploads, backups, configuration, and
   site templates are never touched, and the previous engine is retained as a
   rollback snapshot under `update_work_dir`.
-- Public pages keep serving throughout. The admin panel answers `503` with
-  `Retry-After` for the few seconds the directory swap takes.
+- Admin writes pause during the swap. If the updater stops during a swap, the
+  site-root CLI can recover the engine before the next update.
 
 Schedule a check with either cron form. Servers run UTC, so pick a random
 minute per instance rather than the same one everywhere:
 
 ```
-37 3 * * * /usr/local/bin/php /home/USER/public_html/cms/update-cli.php >/dev/null 2>&1
+37 3 * * * /usr/local/bin/php /home/USER/public_html/.pagecore-update.php >/dev/null 2>&1
 ```
 
 ```
 37 3 * * * /usr/bin/curl -fsS -m 300 -H "X-Pagecore-Update-Key: KEY" "https://example.com/cms/update-cron.php" >/dev/null 2>&1
 ```
 
-The CLI form is preferred: it needs no key, so nothing sensitive travels over
-the wire. The HTTP endpoint requires `update_cron_key`, at least 32 characters,
+With `update_apply` enabled, prepare the site-root launcher before scheduling it:
+
+```bash
+PAGECORE_DOCUMENT_ROOT=/home/USER/public_html php /home/USER/public_html/cms/update-cli.php --prepare-recovery
+```
+
+The site-root CLI can recover an interrupted engine swap. It defaults
+`PAGECORE_DOCUMENT_ROOT` to its own directory and requires no key.
+The HTTP endpoint requires `update_cron_key`, at least 32 characters,
 generated with `php -r "echo bin2hex(random_bytes(32)), PHP_EOL;"`. Leave the
 key empty and the endpoint answers `404`, exactly as an installation without
 the feature would. A key passed as `?key=` also works, for panels that only

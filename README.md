@@ -934,19 +934,24 @@ from `/cms/update.php`. `update_auto_apply` controls only unattended runs;
 set it to `false` if cron should check and report availability but never apply
 the update itself. Set `update_channel` to `off` to disable all checks.
 
-Schedule a daily (or similarly infrequent) cron job after enabling it. The CLI
-form is preferred because it needs no secret in the network request:
-
-```cron
-37 3 * * * /usr/local/bin/php /home/USER/public_html/cms/update-cli.php >/dev/null 2>&1
-```
-
-Make sure the cron environment supplies `PAGECORE_CONFIG` and, where needed,
-`PAGECORE_DOCUMENT_ROOT`, just as the web process does. To prove the job can
-check without applying, run it once with `--check`:
+Prepare the site-root CLI launcher before scheduling automatic updates:
 
 ```bash
-/usr/local/bin/php /home/USER/public_html/cms/update-cli.php --check
+PAGECORE_DOCUMENT_ROOT=/home/USER/public_html /usr/local/bin/php /home/USER/public_html/cms/update-cli.php --prepare-recovery
+```
+
+Schedule the launcher to recover interrupted swaps and check the feed:
+
+```cron
+37 3 * * * /usr/local/bin/php /home/USER/public_html/.pagecore-update.php >/dev/null 2>&1
+```
+
+Supply `PAGECORE_CONFIG` if you keep the private configuration outside the
+standard sibling directory. The launcher defaults `PAGECORE_DOCUMENT_ROOT`
+to its own directory. To check without applying, run it once with `--check`:
+
+```bash
+/usr/local/bin/php /home/USER/public_html/.pagecore-update.php --check
 ```
 
 If the control panel can call only a URL, generate a random 32-byte-or-longer

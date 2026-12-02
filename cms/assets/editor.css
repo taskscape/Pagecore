@@ -276,6 +276,10 @@
 .cms-panel-region .cms-preview,
 .cms-panel-region .cms-revisions { flex: 0 0 auto; }
 .cms-draft-state { grid-area: state; padding: 10px 12px; border-color: #e2e2de; border-radius: 8px; background: #fff; color: #686863; }
+.cms-draft-review, .cms-upload-failures { margin-top: 8px; }
+.cms-draft-review pre { max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cms-draft-review summary { cursor: pointer; }
+.cms-upload-failures button + button { margin-left: 6px; }
 .cms-meta { grid-area: meta; display: grid; grid-template-columns: 1fr; align-content: start; gap: 13px; padding: 18px; border: 1px solid #e2e2de; border-radius: 10px; background: #fff; }
 .cms-meta .cms-field-wide { grid-column: auto; }
 .cms-field label { margin-bottom: 6px; color: #71716c; font-size: 10px; font-weight: 700; letter-spacing: .07em; }

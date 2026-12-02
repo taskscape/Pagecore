@@ -68,6 +68,20 @@ final class PagecoreUpdatePolicy {
         return array('version' => (string) $version, 'commit' => null, 'commit_time' => null, 'channel' => null);
     }
 
+    /** Read the identity on disk without consulting the caller's loaded engine. */
+    public static function readInstalledBuild($directory) {
+        clearstatcache(true);
+        $engine = @file_get_contents($directory . '/engine.php');
+        if (!is_string($engine) || !preg_match('~\bdefine\(\s*[\'"]PAGECORE_VERSION[\'"]\s*,\s*[\'"]([0-9]+\.[0-9]+\.[0-9]+)[\'"]\s*\)~', $engine, $match)) {
+            return null;
+        }
+        $stamp = @file_get_contents($directory . '/build.json');
+        $identity = is_string($stamp) ? self::normalizeBuild(json_decode($stamp, true)) : null;
+        return $identity !== null && $identity['version'] === $match[1]
+            ? $identity
+            : self::unstampedBuild($match[1]);
+    }
+
     public static function isVersion($value) {
         return is_string($value) && preg_match('~^[0-9]+\.[0-9]+\.[0-9]+$~', $value) === 1;
     }

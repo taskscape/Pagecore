@@ -48,8 +48,9 @@ return array(
     // Secret for /cms/update-cron.php. Empty disables the endpoint, which then
     // answers 404 exactly like an instance without the feature. Generate with:
     //   php -r "echo bin2hex(random_bytes(32)), PHP_EOL;"
-    // Prefer the keyless CLI entry where cron can run PHP directly:
-    //   /usr/local/bin/php /home/USER/public_html/cms/update-cli.php
+    // Prepare the keyless CLI entry, then schedule the site-root launcher:
+    //   PAGECORE_DOCUMENT_ROOT=/home/USER/public_html php /home/USER/public_html/cms/update-cli.php --prepare-recovery
+    //   /usr/local/bin/php /home/USER/public_html/.pagecore-update.php
     'update_cron_key' => '',
     'update_cron_min_interval_seconds' => 300,
     'update_check_ttl_seconds' => 21600,

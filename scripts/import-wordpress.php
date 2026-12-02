@@ -46,6 +46,7 @@ $opt = array(
     'copy-uploads' => '1',
     'dry-run' => '0',
     'force' => '0',
+    'allow-empty' => '0',
     'max-memory-mb' => '256',
     'max-statement-bytes' => '16777216',
     'self-test-html' => '0',
@@ -79,6 +80,7 @@ if ($opt['help'] === '1' || ($opt['sql'] === '' && $opt['self-test-html'] !== '1
         . "  --copy-uploads=0|1     copy referenced media files (default 1)\n"
         . "  --dry-run=0|1          validate and build staging output without promotion\n"
         . "  --force=0|1            replace a non-empty target after successful staging\n"
+        . "  --allow-empty=0|1      permit an import that selects no posts or pages\n"
         . "  --max-memory-mb=N      importer PHP memory limit (default 256)\n"
         . "  --max-statement-bytes=N maximum accepted SQL INSERT statement (default 16777216)\n"
         . "  --self-test-html       run the HTML allowlist regression and exit\n");
@@ -109,7 +111,7 @@ if ($opt['self-test-html'] !== '1' && strpos($POST_URL, '{slug}') === false) {
     fwrite(STDERR, "--post-url must contain the literal {slug} placeholder; quote this argument in PowerShell.\n");
     exit(1);
 }
-foreach (array('copy-uploads', 'include-non-public', 'dry-run', 'force') as $booleanOption) {
+foreach (array('copy-uploads', 'include-non-public', 'dry-run', 'force', 'allow-empty') as $booleanOption) {
     if (!in_array($opt[$booleanOption], array('0', '1'), true)) { fwrite(STDERR, "--$booleanOption must be 0 or 1\n"); exit(2); }
 }
 if (!preg_match('~^[A-Za-z0-9_]+$~', $PREFIX)) { fwrite(STDERR, "--table-prefix contains unsupported characters\n"); exit(2); }
@@ -444,6 +446,7 @@ $referencedUploads = array(); // uploads-relative path => true
 $unsafeUploadRefs = 0;
 $categoriesUsed = array();    // slug => name
 $pagesForSearch = array();    // url => [title, 'Page', region]
+$menuObjects = array();       // WordPress object ID => published title and Pagecore route
 $counts = array('post' => 0, 'page' => 0, 'staged_page' => 0, 'skipped_status' => 0, 'skipped_empty_slug' => 0);
 $slugSeen = array();
 
@@ -513,7 +516,9 @@ foreach ($postRows as $r) {
         $regionDir = $OUT_CONTENT . '/pages/' . $slug;
         ensure_dir($regionDir);
         write_import_file($regionDir . '/body.md', $bodyMd);
-        $pagesForSearch['/' . $slug . '/'] = array($title !== '' ? $title : $slug, 'Page', $slug . '/body');
+        $pageUrl = '/' . $slug . '/';
+        $pagesForSearch[$pageUrl] = array($title !== '' ? $title : $slug, 'Page', $slug . '/body');
+        $menuObjects[$id] = array('title' => (string) $title, 'url' => $pageUrl);
         $counts['page']++;
         continue;
     }
@@ -550,15 +555,21 @@ foreach ($postRows as $r) {
     $fm .= "---\n";
 
     write_import_file($OUT_CONTENT . '/posts/' . $slug . '.md', $fm . $bodyMd);
+    if ($status === 'publish') {
+        $menuObjects[$id] = array('title' => (string) $title, 'url' => str_replace('{slug}', $slug, $POST_URL));
+    }
     $counts['post']++;
     if ($counts['post'] % 250 === 0) { say('  ...' . $counts['post'] . ' posts'); }
 }
 
 say(sprintf('Wrote %d posts (%d tagged), %d public pages, staged %d non-public pages for review (skipped %d by status).',
     $counts['post'], isset($counts['tagged']) ? $counts['tagged'] : 0, $counts['page'], $counts['staged_page'], $counts['skipped_status']));
+if ($counts['post'] + $counts['page'] + $counts['staged_page'] === 0 && $opt['allow-empty'] !== '1') {
+    throw new RuntimeException('the import selected no posts or pages; check the SQL dump, table prefix and status filter, or use --allow-empty=1 to confirm an empty import');
+}
 
 $menuLabel = '';
-$navItems = \PagecoreWordPressMenu\imported_nav_items($postRows, $meta, $rel, $tt, $terms, $options, $POST_URL, $menuLabel);
+$navItems = \PagecoreWordPressMenu\imported_nav_items($postRows, $meta, $rel, $tt, $terms, $options, $menuObjects, $menuLabel);
 if ($navItems) {
     $navJson = PagecoreJsonPolicy::encodeStrict($navItems, true);
     write_import_file($OUT_CONTENT . '/nav.json', $navJson . "\n");

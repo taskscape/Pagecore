@@ -77,7 +77,7 @@ function resetSampleSite(targetRoot = sampleRoot, testRoot = process.env.PAGECOR
     if (!isWithin(target, targetRoot)) {
       throw new Error(`Refusing to delete outside assigned sample root: ${target}`);
     }
-    fs.rmSync(target, { recursive: true, force: true });
+    fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
   copyDirContents(fixturesContent, content);
   copyDirContents(fixturesUploads, uploads);

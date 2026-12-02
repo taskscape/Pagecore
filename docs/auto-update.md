@@ -13,7 +13,7 @@ Implementation map:
 | Outbound HTTPS, allowlist, redirects | `cms/modules/update-transport.php` |
 | Extraction and manifest verification | `cms/modules/update-archive.php` |
 | Tree primitives, path safety | `cms/modules/update-files.php` |
-| Cached state, lock, maintenance flag | `cms/modules/update-state.php` |
+| Cached state, lock, maintenance flag, interrupted swap recovery | `cms/modules/update-state.php`, `cms/modules/update-recovery.php` |
 | The ten-stage apply | `cms/modules/update-installer.php` |
 | Configuration binding and orchestration | `cms/update-service.php` |
 | Admin page, keyed endpoint, CLI entry | `cms/update.php`, `cms/update-cron.php`, `cms/update-cli.php` |
@@ -259,16 +259,16 @@ gets `busy`, never a second concurrent swap.
 
 | # | Stage | What it does | Failure |
 | --- | --- | --- | --- |
-| 1 | `preflight` | `update_apply` on; not a checkout; site root and `cms/` writable; `disk_free_space` at least 3x `archive_bytes`; PHP and extensions adequate | abort, nothing touched |
+| 1 | `preflight` | Take the apply lock, recover any pending swap, check environment readiness and re-evaluate the release against the current on-disk stamp | abort before downloading |
 | 2 | `download` | fetch archive to `<private>/updates/work-<id>/archive.zip`; compare SHA-256 to `archive_sha256` | abort, discard work dir |
 | 3 | `extract` | `ZipArchive`, else `PharData` for `.tar.gz` | abort, discard work dir |
 | 4 | `verify` | every `manifest.json` entry present and hash-matched; no extra files; manifest `version`/`commit` equal the feed's; new tree contains `cms/engine.php` and a `cms/build.json` naming the expected commit | abort, discard work dir |
-| 5 | `snapshot` | copy live `cms/` to `<private>/updates/rollback-<version>-<ts>/`; prune to `update_keep` | abort |
-| 6 | `stage` | move the extracted `cms` to `<siteroot>/cms.new-<id>` — same filesystem, so step 8 is a rename | abort, remove staged dir |
-| 7 | `preserve` | copy `update_preserve` files (default `config.php`) from live into staged | abort, remove staged dir |
-| 8 | `commit` | set maintenance flag; `rename(cms -> cms.old-<id>)`; `rename(cms.new-<id> -> cms)`; clear flag | rename back immediately |
-| 9 | `postcheck` | structural check of the new tree; `opcache_reset()` where the SAPI shares one | roll back by swapping `cms.old-<id>` in |
-| 10 | `finalize` | write `last_apply`, refresh the stamp, audit, delete `cms.old-<id>` | logged, not fatal |
+| 5 | `stage` | Move the extracted `cms` to `<siteroot>/cms.new-<id>` on the same filesystem | abort, remove staged dir |
+| 6 | `preserve` | Carry over configured preserved files and validate staged PHP | abort, remove staged dir |
+| 7 | `snapshot` | Install the stable CLI launcher and back up the live engine under `update_work_dir` | abort, keep the live engine |
+| 8 | `commit` | Record a prepared swap journal, rename live to `cms.old-<id>`, and promote staged to live | recover the previous engine |
+| 9 | `postcheck` | Structurally check the live tree and persist the committed phase | roll back if verification or recording fails |
+| 10 | `finalize` | Reset opcode cache where available, clean temporary trees, clear the journal, and prune retained snapshots | launcher can retry cleanup |
 
 ### 6.1 The running-code hazard
 
@@ -288,29 +288,32 @@ on shared hosting, hence keeping the archive small — `cms/` is a few hundred K
 ### 6.2 What is never touched
 
 Content, uploads, backups, the private config, and site templates. The update
-replaces `cms/` only. `content/` and `uploads/` inside the archive are install
-seeds; the updater ignores them. A production layout keeps all of it outside the
+replaces `cms/` and maintains the site-root CLI launcher. `content/` and
+`uploads/` inside the archive are install seeds. A production layout keeps them outside the
 document root anyway, but the flat sample layout must survive an update too,
 which is what `update_preserve` covers.
 
 ### 6.3 Maintenance window
 
-`<private>/state/maintenance.json` (`{until, reason, id}`) is set around steps 8–9
-only. While set, `engine.php` returns `503` with `Retry-After: 15` for admin
-pages and API mutations. **Public pages keep serving** — an update must not take
-the site down, and it does not need to: content is untouched and served by code
-that is already loaded. The flag auto-expires after 120 s so a crashed update
-cannot wedge the admin panel.
+`<private>/state/maintenance.json` is set around the swap. During maintenance,
+admin pages and API mutations return `503` with `Retry-After: 15`. The two
+renames briefly leave the engine path absent for requests that need to load it.
+The private `update-swap.json` journal keeps maintenance active for an
+interrupted, unverified swap. Once verification is recorded, admin writes can
+resume while the launcher retries cleanup. A standalone maintenance marker
+expires after 120 seconds.
+
+The site-root launcher works even while `cms/` is absent. Under the apply lock
+it restores the previous engine if verification was not recorded, or finishes
+cleanup if the new engine was committed. The private snapshot remains available.
 
 ### 6.4 Honest limits of `postcheck`
 
-An in-process check cannot prove the new tree boots. What step 9 actually does is
-structural: every manifest file present and hash-matched, and `engine.php`
-tokenizes cleanly via `token_get_all` (which catches truncation and partial
-writes). Real boot verification requires a second process; where a `php` binary is
-discoverable the installer runs `php -l` across the new tree and, failing that,
-accepts the structural check. Rollback is one rename either way, and the retained
-snapshot makes it recoverable by hand.
+Before promotion the installer checks manifest hashes and validates the staged
+PHP. After promotion it checks that declared engine files are present and that
+`engine.php` parses. A separate process is required to verify full application
+startup. The journal and retained snapshot remain available if rollback is
+interrupted.
 
 ## 7. Admin surface
 
@@ -391,15 +394,26 @@ Response is one line of JSON:
 `status` is one of `applied`, `up_to_date`, `available` (found but
 `update_auto_apply` off), `throttled`, `busy`, `failed`, `disabled`.
 
-### 8.2 `cms/update-cli.php`
+### 8.2 CLI updater and recovery
 
 Guarded by `PHP_SAPI === 'cli'` and denied by `.htaccess` and the request guard.
 Needs no key: filesystem access is the authorisation. Exit codes `0` success or
 no-op, `1` failed, `2` misconfigured — so cron mail and panel monitoring report
 something useful.
 
-Prefer this form. It keeps the key off the wire entirely and gives the web worker
-no reason to hold write access to code.
+Prefer the CLI form. It keeps the key off the wire. With `update_apply` enabled,
+prepare the site-root `.pagecore-update.php` launcher before the next apply:
+
+```bash
+PAGECORE_DOCUMENT_ROOT=/home/USER/public_html php /home/USER/public_html/cms/update-cli.php --prepare-recovery
+```
+
+The installer also creates it automatically before swapping the engine.
+Point the scheduled job at the site-root launcher so the next invocation can
+recover even when the engine directory is absent. The launcher accepts the
+usual CLI flags, defaults `PAGECORE_DOCUMENT_ROOT` to its own directory, and
+delegates to the live engine after recovery. To recover
+without checking for a release, run `php /home/USER/public_html/.pagecore-update.php --recover`.
 
 ### 8.3 Cron entries for this host
 
@@ -409,7 +423,7 @@ so a hundred sites do not hit the CDN on the same second.
 PHP CLI, preferred:
 
 ```
-37 3 * * * /usr/local/bin/php /home/USER/public_html/cms/update-cli.php >/dev/null 2>&1
+37 3 * * * /usr/local/bin/php /home/USER/public_html/.pagecore-update.php >/dev/null 2>&1
 ```
 
 HTTP with the key in a header:

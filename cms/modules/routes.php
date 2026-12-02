@@ -44,6 +44,22 @@ final class PagecoreRoutes {
         return true;
     }
 
+    public static function origin(string $url): ?string {
+        $parts = parse_url($url);
+        $scheme = strtolower($parts['scheme'] ?? '');
+        if (!isset($parts['host']) || !in_array($scheme, array('http', 'https'), true)
+            || isset($parts['user']) || isset($parts['pass'])) { return null; }
+        $port = $parts['port'] ?? ($scheme === 'https' ? 443 : 80);
+        return $scheme . '://' . strtolower($parts['host'])
+            . ($port === ($scheme === 'https' ? 443 : 80) ? '' : ':' . $port);
+    }
+
+    public static function routeKey(string $url): ?string {
+        $path = parse_url($url, PHP_URL_PATH);
+        if ($path === false) { return null; }
+        return self::normalizePrefix(rawurldecode(is_string($path) && $path !== '' ? $path : '/'));
+    }
+
     public static function post($pattern, $slug) {
         $pattern = (string) $pattern;
         if (strpos($pattern, '{slug}') === false) { $pattern = rtrim($pattern, '/') . '/{slug}/'; }

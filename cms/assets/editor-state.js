@@ -6,13 +6,19 @@
     var previewController = null;
     var uploadTail = Promise.resolve();
 
+    function cancelPreview() {
+      previewGeneration += 1;
+      if (previewController) { previewController.abort(); }
+      previewController = null;
+    }
+
     return {
       beginPreview: function () {
-        previewGeneration += 1;
-        if (previewController) { previewController.abort(); }
+        cancelPreview();
         previewController = typeof AbortController !== 'undefined' ? new AbortController() : null;
         return { generation: previewGeneration, signal: previewController ? previewController.signal : undefined };
       },
+      cancelPreview: cancelPreview,
       isCurrentPreview: function (generation) { return generation === previewGeneration; },
       enqueueUpload: function (operation) {
         var next = uploadTail.then(operation, operation);
@@ -69,6 +75,12 @@
       if (tag === 'img') return '![' + escapeText(node.getAttribute('alt') || '') + '](' + destination(node, 'src') + ')';
       if (tag === 'br') return '  \n';
       if (tag === 'hr') return '---\n\n';
+      if (tag === 'figure' && node.classList.contains('pdf-embed')) {
+        var link = node.querySelector('.pdf-download a[download]');
+        if (!link) throw new Error('Use Edit to change this PDF block without losing its download link.');
+        var caption = link.textContent.replace(/^Download PDF: /, '').replace(/[\\"]/g, '\\$&');
+        return 'pdf:' + link.getAttribute('href') + ' "' + caption + '"\n\n';
+      }
       if (tag === 'table') {
         var rows = Array.prototype.map.call(node.rows, function (row) {
           return '| ' + Array.prototype.map.call(row.cells, function (cell) { return trim(children(cell)); }).join(' | ') + ' |';
@@ -95,11 +107,6 @@
       if (tag === 'del' || tag === 's' || tag === 'strike') return '~~' + body + '~~';
       if (tag === 'a') return '[' + body + '](' + destination(node, 'href') + ')';
       if (tag === 'blockquote') return trim(body).replace(/^/gm, '> ') + '\n\n';
-      if (tag === 'p' && node.classList.contains('pdf-download')) {
-        var link = node.querySelector('a[download]');
-        if (!link) throw new Error('Use Edit to change this PDF block without losing its download link.');
-        return 'pdf:' + link.getAttribute('href') + ' "' + link.textContent.replace(/^Download PDF: /, '').replace(/"/g, '&quot;') + '"\n\n';
-      }
       if (tag === 'p' || tag === 'div' || tag === 'figure') return trim(body) + '\n\n';
       if (tag === 'span') return body;
       throw new Error('Use Edit to change this content without losing its formatting.');

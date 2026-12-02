@@ -65,6 +65,7 @@ final class PagecoreUpdateInstaller {
         return class_exists('PagecoreUpdateArchive')
             && class_exists('PagecoreUpdateFiles')
             && class_exists('PagecoreUpdatePolicy')
+            && class_exists('PagecoreUpdateRecovery')
             && class_exists('PagecoreUpdateState')
             && class_exists('PagecoreOperationalBoundary')
             && class_exists('PagecoreJsonPolicy')
@@ -145,18 +146,37 @@ final class PagecoreUpdateInstaller {
                 'created' => (int) @filemtime($this->workDirectory . '/' . $item),
             );
         }
-        usort($found, function ($left, $right) { return $right['created'] <=> $left['created']; });
+        usort($found, function ($left, $right) {
+            $byTime = $right['created'] <=> $left['created'];
+            if ($byTime !== 0) { return $byTime; }
+            return strcmp(substr(strrchr($right['name'], '-'), 1), substr(strrchr($left['name'], '-'), 1));
+        });
         return $found;
     }
 
+    /** Prepare the stable launcher without fetching or applying a release. */
+    public function prepareRecovery() {
+        if (!$this->option('apply', false) || $this->isCheckout()) { return false; }
+        $lock = PagecoreUpdateState::lock($this->stateDirectory);
+        if ($lock === null) { return false; }
+        try {
+            return PagecoreUpdateRecovery::installLauncher($this->siteRoot, $this->stateDirectory, $this->workDirectory);
+        } finally {
+            PagecoreUpdateState::unlock($lock);
+        }
+    }
+
     /** Serialize every apply behind one non-blocking lock. */
-    public function apply(array $feed, array $installed) {
+    public function apply(array $feed, array $environment = array()) {
         $lock = PagecoreUpdateState::lock($this->stateDirectory);
         if ($lock === null) {
             return new PagecoreUpdateOutcome(false, 'busy', 'Another update is already running.', 'lock');
         }
         try {
-            return $this->run($feed, $installed);
+            if (!PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory)) {
+                return new PagecoreUpdateOutcome(false, 'failed', 'Resolve the interrupted engine update before applying a new release.', 'recovery');
+            }
+            return $this->run($feed, $environment);
         } catch (Throwable $error) {
             return new PagecoreUpdateOutcome(false, 'failed', 'The update stopped unexpectedly.', 'unhandled');
         } finally {
@@ -164,15 +184,26 @@ final class PagecoreUpdateInstaller {
         }
     }
 
-    private function run(array $feed, array $installed) {
-        $from = PagecoreUpdatePolicy::describe($installed);
+    private function run(array $feed, array $environment) {
         $to = PagecoreUpdatePolicy::describe($feed);
+        $installed = PagecoreUpdatePolicy::readInstalledBuild($this->cmsDirectory());
+        $from = $installed === null ? null : PagecoreUpdatePolicy::describe($installed);
+        $decision = $installed === null ? null : PagecoreUpdatePolicy::decide($installed, $feed, $environment);
+        if ($decision !== null && $decision['decision'] === 'up_to_date') {
+            return new PagecoreUpdateOutcome(false, 'up_to_date', $decision['reason'], 'policy', $from, $to);
+        }
 
         $checks = $this->preflight($feed);
         if (!$this->preflightPassed($checks)) {
             foreach ($checks as $check) {
                 if (!$check['ok']) { return new PagecoreUpdateOutcome(false, 'blocked', $check['label'] . ': ' . $check['detail'], 'preflight', $from, $to); }
             }
+        }
+        if ($installed === null || $decision === null) {
+            return new PagecoreUpdateOutcome(false, 'blocked', 'Could not verify the installed engine version.', 'identity', null, $to);
+        }
+        if ($decision['decision'] !== 'available') {
+            return new PagecoreUpdateOutcome(false, 'blocked', $decision['reason'], 'policy', $from, $to);
         }
         if (!self::warm()) {
             return new PagecoreUpdateOutcome(false, 'failed', 'Update components could not be prepared.', 'preflight', $from, $to);
@@ -223,20 +254,25 @@ final class PagecoreUpdateInstaller {
                     return $this->abort($work, 'validate', $validationError, $from, $to);
                 }
             }
+            if (!PagecoreUpdateRecovery::installLauncher($this->siteRoot, $this->stateDirectory, $this->workDirectory)) {
+                PagecoreUpdateFiles::removeTree($staged);
+                return $this->abort($work, 'stage', 'Could not install the recovery launcher beside the engine.', $from, $to);
+            }
             if (!$this->snapshot($installed)) {
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'snapshot', 'Could not store a rollback snapshot of the current engine.', $from, $to);
             }
 
             // ---- Nothing below this line may require() a path inside cms/. ----
-            if (!PagecoreUpdateState::setMaintenance($this->stateDirectory, $identifier)) {
+            if (!PagecoreUpdateState::setMaintenance($this->stateDirectory, $identifier)
+                || !PagecoreUpdateRecovery::writeJournal($this->stateDirectory, $identifier, 'prepared')) {
+                PagecoreUpdateState::clearMaintenance($this->stateDirectory);
                 PagecoreUpdateFiles::removeTree($staged);
                 return $this->abort($work, 'commit', 'Could not start the maintenance window.', $from, $to);
             }
             $live = $this->cmsDirectory();
             if (!$this->renameDirectory($live, $retired)) {
-                PagecoreUpdateState::clearMaintenance($this->stateDirectory);
-                PagecoreUpdateFiles::removeTree($staged);
+                PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory);
                 return $this->abort($work, 'commit', 'Could not retire the current engine directory.', $from, $to);
             }
             if (!$this->renameDirectory($staged, $live)) {
@@ -250,15 +286,22 @@ final class PagecoreUpdateInstaller {
                 return $this->rollback($work, $staged, $retired, true, 'postcheck', $failure, $from, $to);
             }
 
-            if (function_exists('opcache_reset')) { @opcache_reset(); }
-            PagecoreUpdateState::clearMaintenance($this->stateDirectory);
-            PagecoreUpdateFiles::removeTree($retired);
-            PagecoreUpdateFiles::removeTree($work);
+            if (!PagecoreUpdateRecovery::writeJournal($this->stateDirectory, $identifier, 'committed')) {
+                return $this->rollback($work, $staged, $retired, true, 'commit', 'Could not persist the verified update.', $from, $to);
+            }
+            if (!PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory)) {
+                return new PagecoreUpdateOutcome(true, 'applied', 'Updated to ' . $to . '. The recovery launcher can finish cleanup.', 'finalize', $from, $to);
+            }
             $this->pruneSnapshots();
             return new PagecoreUpdateOutcome(true, 'applied', 'Updated to ' . $to . '.', 'finalize', $from, $to);
         } catch (Throwable $error) {
-            PagecoreUpdateFiles::removeTree($work);
-            PagecoreUpdateState::clearMaintenance($this->stateDirectory);
+            if (PagecoreUpdateRecovery::pending($this->stateDirectory)) {
+                PagecoreUpdateRecovery::recover($this->siteRoot, $this->stateDirectory, $this->workDirectory);
+            } else {
+                PagecoreUpdateFiles::removeTree($staged);
+                PagecoreUpdateFiles::removeTree($work);
+                PagecoreUpdateState::clearMaintenance($this->stateDirectory);
+            }
             return new PagecoreUpdateOutcome(false, 'failed', 'The update stopped unexpectedly.', 'unhandled', $from, $to);
         }
     }
@@ -284,8 +327,8 @@ final class PagecoreUpdateInstaller {
             return $this->abort($work, 'rollback', $failure . ' Automatic rollback failed.' . $location . ' Restore a working CMS before resuming updates.', $from, $to);
         }
 
-        PagecoreUpdateState::clearMaintenance($this->stateDirectory);
         PagecoreUpdateFiles::removeTree($staged);
+        PagecoreUpdateRecovery::clear($this->stateDirectory);
         return $this->abort($work, $stage, $failure . ' The previous version was restored.', $from, $to);
     }
 
@@ -311,8 +354,8 @@ final class PagecoreUpdateInstaller {
     private function snapshot(array $installed) {
         if (!PagecoreUpdateState::ensureDirectory($this->workDirectory)) { return false; }
         $version = isset($installed['version']) ? $installed['version'] : '0.0.0';
-        $target = $this->workDirectory . '/rollback-' . preg_replace('~[^0-9A-Za-z._-]~', '', $version) . '-' . gmdate('Ymd\THis');
-        if (is_dir($target)) { PagecoreUpdateFiles::removeTree($target); }
+        $stamp = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Ymd\THis.u') . bin2hex(random_bytes(4));
+        $target = $this->workDirectory . '/rollback-' . preg_replace('~[^0-9A-Za-z._-]~', '', $version) . '-' . $stamp;
         return PagecoreUpdateFiles::copyTree($this->cmsDirectory(), $target);
     }
 

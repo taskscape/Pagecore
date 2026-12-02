@@ -26,6 +26,7 @@ $tests = @(
     'request-guard.php',
     'routes.php',
     'runtime-policy.php',
+    'session-context.php',
     'slug-policy.php',
     'statistics.php',
     'template-discovery.php',
@@ -51,3 +52,4 @@ foreach ($test in $tests) {
 }
 $elapsed = [Math]::Round(((Get-Date) - $started).TotalSeconds, 2)
 Write-Host "PASS: $passed isolated PHP unit/security contracts in $elapsed seconds"
+& (Join-Path $PSScriptRoot 'Test-AdminPassword.ps1')

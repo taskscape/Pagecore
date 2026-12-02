@@ -19,11 +19,16 @@ try {
     template_check($cached['keys'] === $first['keys'], 'Cached discovery changed stable template keys.');
 
     $home = $root . DIRECTORY_SEPARATOR . 'home.php';
+    $mtime = filemtime($home);
+    $size = filesize($home);
     file_put_contents($home, "<?php cms_editable('hero/strap'); ?>");
-    touch($home, time() + 2);
+    touch($home, $mtime);
     clearstatcache(true, $home);
     $changed = PagecoreTemplateDiscovery::discover($root, array('home.php', 'pages'), 20, $first['cache']);
-    template_check(in_array('hero/strap', $changed['keys'], true), 'Path/mtime cache did not invalidate after a template edit.');
+    $fresh = PagecoreTemplateDiscovery::discover($root, array('home.php', 'pages'), 20);
+    template_check(filemtime($home) === $mtime && filesize($home) === $size, 'The edit changed the fixture timestamp or size.');
+    template_check($changed['keys'] === $fresh['keys'] && in_array('hero/strap', $changed['keys'], true),
+        'Same-size edit with preserved timestamp did not invalidate template discovery.');
     template_check(!in_array('hero/title', $changed['keys'], true), 'Invalidated cache retained a removed key.');
 
     for ($index = 0; $index < 8; $index++) {

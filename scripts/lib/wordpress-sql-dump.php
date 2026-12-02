@@ -32,41 +32,65 @@ final class PagecoreWordPressSqlDump {
     }
 
     public static function rows($sql, $table, ?array $canonicalColumns = null) {
-        $rows = array();
-        $len = strlen($sql);
-        $pattern = '~INSERT INTO\s+`' . preg_quote($table, '~') . '`\s*(?:\(([^()]*)\))?\s*VALUES\s*~';
-        $from = 0;
-        while ($from < $len && preg_match($pattern, $sql, $match, PREG_OFFSET_CAPTURE, $from)) {
-            $declared = (isset($match[1]) && $match[1][1] !== -1) ? self::columnNames($match[1][0]) : null;
-            $i = $match[0][1] + strlen($match[0][0]);
-            $depth = 0; $cur = ''; $inq = false; $esc = false; $tuples = array();
-            for (; $i < $len; $i++) {
-                $ch = $sql[$i];
-                if ($esc) { $cur .= $ch; $esc = false; continue; }
-                if ($ch === '\\') { $cur .= $ch; $esc = true; continue; }
-                if ($ch === "'") { $inq = !$inq; $cur .= $ch; continue; }
-                if (!$inq) {
-                    if ($ch === '(') { if ($depth === 0) { $cur = ''; } else { $cur .= $ch; } $depth++; continue; }
-                    if ($ch === ')') { $depth--; if ($depth < 0) { throw new RuntimeException('malformed SQL tuple'); } if ($depth === 0) { $tuples[] = $cur; $cur = ''; } else { $cur .= $ch; } continue; }
-                    if ($ch === ';' && $depth === 0) { break; }
-                }
-                $cur .= $ch;
+        $handle = fopen('php://memory', 'w+b');
+        if ($handle === false) { throw new RuntimeException('could not open SQL stream'); }
+        try {
+            if (fwrite($handle, $sql) !== strlen($sql) || !rewind($handle)) {
+                throw new RuntimeException('could not read SQL stream');
             }
-            if ($inq || $depth !== 0) { throw new RuntimeException('unterminated SQL tuple'); }
-            foreach ($tuples as $tuple) {
-                $rows[] = ($declared !== null && $canonicalColumns !== null)
-                    ? self::remapTuple($tuple, $declared, $canonicalColumns, $table)
-                    : $tuple;
-            }
-            $from = $i;
+            return self::streamRows($handle, array($table), strlen($sql), array($table => $canonicalColumns), false)[$table];
+        } finally { fclose($handle); }
+    }
+
+    private static function appendStatement($sql, $complete, $overflow, array &$result, array $schemas) {
+        if (!preg_match('~\A(?:INSERT|REPLACE)\b~i', $sql)) { return; }
+        $identifier = '(?:`[^`]+`|[a-z0-9_]+)';
+        $header = '~\A(INSERT|REPLACE)\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*'
+            . '(?:INTO\s+)?(?:' . $identifier . '\s*\.\s*)?(' . $identifier . ')(?=\s|\(|\z)~i';
+        if (!preg_match($header, $sql, $match)) { throw new RuntimeException('could not identify SQL INSERT table'); }
+        $table = trim($match[2], '`');
+        if (!array_key_exists($table, $result)) { return; }
+        if ($overflow) { throw new RuntimeException('SQL INSERT exceeds configured statement bound for ' . $table); }
+        if (!$complete) { throw new RuntimeException('unterminated SQL INSERT statement for ' . $table); }
+        if (strcasecmp($match[1], 'INSERT') !== 0
+            || !preg_match('~\G\s*(?:\(([^()]*)\))?\s*VALUES\b\s*~i', $sql, $values, 0, strlen($match[0]))) {
+            throw new RuntimeException('unsupported SQL INSERT format for ' . $table . '; expected INSERT ... VALUES');
         }
-        return $rows;
+        $canonical = $schemas[$table] ?? null;
+        $declared = isset($values[1]) ? self::columnNames($values[1]) : null;
+        $length = strlen($sql);
+        $offset = strlen($match[0]) + strlen($values[0]);
+        do {
+            $offset += strspn($sql, " \t\r\n\v\f", $offset);
+            if (($sql[$offset] ?? null) !== '(') { throw new RuntimeException('malformed SQL tuple for ' . $table); }
+            $start = ++$offset;
+            $depth = 1;
+            $quoted = false;
+            for (; $offset < $length; $offset++) {
+                $character = $sql[$offset];
+                if ($quoted && $character === '\\') { $offset++; continue; }
+                if ($character === "'") { $quoted = !$quoted; continue; }
+                if ($quoted) { continue; }
+                if ($character === '(') { $depth++; }
+                if ($character === ')' && --$depth === 0) { break; }
+            }
+            if ($depth !== 0 || $quoted) { throw new RuntimeException('unterminated SQL tuple for ' . $table); }
+            $tuple = substr($sql, $start, $offset - $start);
+            $result[$table][] = $declared !== null && $canonical !== null
+                ? self::remapTuple($tuple, $declared, $canonical, $table)
+                : $tuple;
+            $offset++;
+            $offset += strspn($sql, " \t\r\n\v\f", $offset);
+            if ($offset === $length) { return; }
+            if ($sql[$offset] !== ',') { throw new RuntimeException('unsupported SQL INSERT suffix for ' . $table); }
+            $offset++;
+        } while (true);
     }
 
     /** Split a declared `(`a`, `b`)` list into lower-cased column names. */
     private static function columnNames($raw) {
         $names = array();
-        foreach (explode(',', $raw) as $name) { $names[] = strtolower(trim(trim($name), '`" ')); }
+        foreach (explode(',', $raw) as $name) { $names[] = strtolower(trim(trim($name), '`"')); }
         return $names;
     }
 
@@ -115,34 +139,63 @@ final class PagecoreWordPressSqlDump {
     }
 
     public static function rowsFromFile($path, array $tables, $maxStatementBytes, array $schemas = array()) {
-        $result = array_fill_keys($tables, array());
         $handle = fopen($path, 'rb');
         if ($handle === false) { throw new RuntimeException('could not open SQL dump'); }
-        $buffer = '';
-        $table = null;
-        try {
-            while (($line = fgets($handle)) !== false) {
-                $candidate = ltrim($line, "\xEF\xBB\xBF \t");
-                if ($buffer === '' && preg_match('~^INSERT INTO\s+`([^`]+)`\s*(?:\([^()]*\))?\s*VALUES~', $candidate, $match)) {
-                    $table = in_array($match[1], $tables, true) ? $match[1] : null;
-                    if ($table !== null) { $line = $candidate; }
+        try { return self::streamRows($handle, $tables, $maxStatementBytes, $schemas); }
+        finally { fclose($handle); }
+    }
+
+    /** Scan SQL statement boundaries while retaining at most one bounded prefix. */
+    private static function streamRows($handle, array $tables, $maxStatementBytes, array $schemas, $requireTerminator = true) {
+        $result = array_fill_keys($tables, array());
+        $statement = $tail = $quote = $comment = '';
+        $escaped = $overflow = false;
+        $first = true;
+        do {
+            $chunk = fread($handle, 8192);
+            if ($chunk === false || ($chunk === '' && !feof($handle))) { throw new RuntimeException('failed while reading SQL dump'); }
+            if ($first && str_starts_with($chunk, "\xEF\xBB\xBF")) { $chunk = substr($chunk, 3); }
+            $first = false;
+            $chunk = $tail . $chunk;
+            // Hold enough lookahead to recognize comment delimiters across reads.
+            $limit = strlen($chunk) - (feof($handle) ? 0 : 2);
+            for ($i = 0; $i < $limit; $i++) {
+                $ch = $chunk[$i];
+                $next = $chunk[$i + 1] ?? '';
+                if ($comment === 'block') {
+                    if ($ch === '*' && $next === '/') { $comment = ''; $i++; }
+                    continue;
                 }
-                if ($table !== null) {
-                    $buffer .= $line;
-                    if (strlen($buffer) > $maxStatementBytes) { throw new RuntimeException('SQL INSERT exceeds configured statement bound for ' . $table); }
+                if ($comment === 'line') {
+                    if ($ch !== "\n" && $ch !== "\r") { continue; }
+                    $comment = '';
                 }
-                if (substr(rtrim($line), -1) === ';') {
-                    if ($table !== null) {
-                        $canonical = isset($schemas[$table]) ? $schemas[$table] : null;
-                        $result[$table] = array_merge($result[$table], self::rows($buffer, $table, $canonical));
-                    }
-                    $buffer = '';
-                    $table = null;
+                if ($quote !== '') {
+                    if ($escaped) { $escaped = false; }
+                    elseif ($ch === '\\') { $escaped = true; }
+                    elseif ($ch === $quote) { $quote = ''; }
+                } elseif ($ch === ';') {
+                    self::appendStatement($statement, true, $overflow, $result, $schemas);
+                    $statement = '';
+                    $overflow = false;
+                    continue;
+                } elseif ($ch === "'" || $ch === '"' || $ch === '`') {
+                    $quote = $ch;
+                } elseif ($ch === '/' && $next === '*') {
+                    $comment = 'block';
+                    $ch = ' ';
+                    $i++;
+                } elseif ($ch === '#' || ($ch === '-' && $next === '-' && ctype_space($chunk[$i + 2] ?? ''))) {
+                    $comment = 'line';
+                    continue;
                 }
+                if ($overflow || ($statement === '' && ctype_space($ch))) { continue; }
+                if (strlen($statement) === $maxStatementBytes) { $overflow = true; continue; }
+                $statement .= $ch;
             }
-            if ($buffer !== '') { throw new RuntimeException('unterminated SQL INSERT statement'); }
-            if (!feof($handle)) { throw new RuntimeException('failed while reading SQL dump'); }
-        } finally { fclose($handle); }
+            $tail = substr($chunk, $i);
+        } while (!feof($handle));
+        self::appendStatement($statement, !$requireTerminator, $overflow, $result, $schemas);
         return $result;
     }
 }

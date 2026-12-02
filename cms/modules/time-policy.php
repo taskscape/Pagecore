@@ -9,10 +9,11 @@ final class PagecoreTimePolicy {
     }
 
     public static function parsePostDate($value, $timezone) {
+        if (!is_string($value) || str_contains($value, "\0")) { return null; }
         $zone = self::timezone($timezone);
         if (!$zone) { return null; }
         foreach (self::POST_FORMATS as $format) {
-            $date = DateTimeImmutable::createFromFormat('!' . $format, (string) $value, $zone);
+            $date = DateTimeImmutable::createFromFormat('!' . $format, $value, $zone);
             $errors = DateTimeImmutable::getLastErrors();
             if ($date && ($errors === false || ($errors['warning_count'] === 0 && $errors['error_count'] === 0)) && $date->format($format) === $value) { return $date; }
         }

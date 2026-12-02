@@ -8,7 +8,6 @@
     var TOKEN = CFG.token || '';
     var VERSION = CFG.version || '';
     var CLIENT = window.PagecoreAdminClient.create(CFG);
-    var STATE = window.PagecoreEditorState.create();
     var VIEW = window.PagecoreEditorView;
 
     /* ---------------------------------------------------------- helpers */
@@ -322,9 +321,15 @@
 
     function closeEditor(panel, force) {
         if (activePanel !== panel) return;
-        if (!force && panel._dirty && !confirm('Discard unsaved changes?')) return;
+        if (!force && (panel._hasUploads || panel._dirty)) {
+            var message = panel._hasUploads
+                ? 'Close the editor and discard unsaved changes and pending or failed file insertions?'
+                : 'Discard unsaved changes?';
+            if (!confirm(message)) return;
+        }
         document.removeEventListener('keydown', panel._keys);
         if (panel._dialog) panel._dialog.deactivate();
+        panel._cancelPreview();
         window.cmsInsertMedia = null;
         panel._overlay.remove();
         panel.remove();
@@ -335,7 +340,10 @@
         if (regionEl._cmsInlineState && regionEl._cmsInlineState.active) {
             cancelInline(regionEl._cmsInlineState, false);
         }
-        if (activePanel) closeEditor(activePanel, true);
+        if (activePanel) {
+            closeEditor(activePanel, false);
+            if (activePanel) return;
+        }
         var key = regionEl.getAttribute('data-cms-key');
         var isPost = key.indexOf('post:') === 0;
         var isPage = regionEl.getAttribute('data-cms-page') === '1';
@@ -344,6 +352,11 @@
         var publishedRevision = 'missing';
         var busy = false;
         var editGeneration = 0;
+        var editorState = window.PagecoreEditorState.create();
+        var reviewedRevision = null;
+        var reviewGeneration = 0;
+        var pendingUploads = 0;
+        var failedUploads = [];
 
         var overlay = h('div', 'cms-overlay');
         overlay.addEventListener('click', function () { closeEditor(panel, false); });
@@ -352,6 +365,7 @@
         activePanel = panel;
         panel._overlay = overlay;
         panel._dirty = false;
+        panel._cancelPreview = editorState.cancelPreview;
         panel.setAttribute('aria-labelledby', 'cms-editor-title');
 
         var head = h('div', 'cms-panel-head');
@@ -373,7 +387,30 @@
         var body = h('div', 'cms-panel-body');
         panel.appendChild(body);
 
-        var draftState = h('div', 'cms-draft-state', 'Loading…');
+        var draftState = h('div', 'cms-draft-state');
+        var draftMessage = h('div', null, 'Loading…');
+        var draftReview = h('details', 'cms-draft-review');
+        draftReview.hidden = true;
+        draftReview.appendChild(h('summary', null, 'Review current published version'));
+        draftReview.appendChild(h('p', null, 'Compare the published version with your draft and merge any changes before updating the draft base.'));
+        var publishedReview = h('pre', null);
+        draftReview.appendChild(publishedReview);
+        var rebaseBtn = h('button', 'cms-btn cms-btn-ghost', 'Use reviewed version as draft base');
+        rebaseBtn.type = 'button';
+        draftReview.appendChild(rebaseBtn);
+        draftState.appendChild(draftMessage);
+        draftState.appendChild(draftReview);
+        var uploadFailures = h('div', 'cms-upload-failures');
+        uploadFailures.hidden = true;
+        var uploadFailureMessage = h('p', null);
+        uploadFailureMessage.setAttribute('role', 'status');
+        var retryUploads = h('button', 'cms-btn cms-btn-ghost', 'Retry failed uploads');
+        var discardUploads = h('button', 'cms-btn cms-btn-ghost', 'Discard failed uploads');
+        retryUploads.type = discardUploads.type = 'button';
+        uploadFailures.appendChild(uploadFailureMessage);
+        uploadFailures.appendChild(retryUploads);
+        uploadFailures.appendChild(discardUploads);
+        draftState.appendChild(uploadFailures);
         body.appendChild(draftState);
 
         /* post meta form */
@@ -539,7 +576,7 @@
             return activePanel === panel;
         }
         function canMutate() {
-            return isOpen() && !busy && !ta.disabled;
+            return isOpen() && !busy && !ta.disabled && !panel._hasUploads;
         }
         function markDirty() {
             editGeneration += 1;
@@ -547,7 +584,7 @@
         }
         function markSaved(generation) {
             panel._dirty = editGeneration !== generation;
-            return !panel._dirty;
+            return !panel._dirty && !panel._hasUploads;
         }
         function setStatus(text, isError) {
             if (!isOpen()) return;
@@ -555,12 +592,19 @@
             status.textContent = text || '';
         }
         function syncButtons() {
-            var disabled = busy || ta.disabled;
+            panel._hasUploads = pendingUploads > 0 || failedUploads.length > 0;
+            var disabled = !canMutate();
             draftBtn.disabled = disabled;
             mediaBtn.disabled = disabled;
             previewBtn.disabled = disabled;
-            publishBtn.disabled = disabled;
+            publishBtn.disabled = disabled || draftNeedsReview();
             discardBtn.disabled = disabled || !currentDraft;
+            rebaseBtn.disabled = disabled || reviewedRevision === null;
+            uploadFailures.hidden = failedUploads.length === 0;
+            retryUploads.disabled = discardUploads.disabled = busy || pendingUploads > 0;
+            uploadFailureMessage.textContent = failedUploads.length
+                ? 'Upload failed for ' + failedUploads.map(function (file) { return file.name; }).join(', ') + '.'
+                : '';
             Array.prototype.forEach.call(revisions.querySelectorAll('button'), function (button) {
                 button.disabled = disabled;
             });
@@ -598,7 +642,11 @@
         function currentPayload(target) {
             var revision = target === 'draft' ? draftRevision() : publishedRevision;
             var out = { key: key, markdown: ta.value, revision: revision };
-            if (target === 'published') { out.draft_revision = draftRevision(); }
+            if (target === 'published') {
+                out.draft_revision = draftRevision();
+            } else {
+                out.base_revision = publishedRevision;
+            }
             var meta = currentMeta();
             Object.keys(meta).forEach(function (k) { out[k] = meta[k]; });
             return out;
@@ -635,11 +683,22 @@
             ta.value = payload.markdown || '';
             setMeta(payload.meta || {});
         }
+        function draftNeedsReview() {
+            return currentDraft !== null
+                && (!currentDraft.base_revision || currentDraft.base_revision !== currentDraft.published_revision);
+        }
         function updateDraftState(draft) {
             currentDraft = draft || null;
-            draftState.textContent = currentDraft
+            draftMessage.textContent = currentDraft
                 ? 'Loaded saved draft: ' + currentDraft.updated
                 : 'No saved draft. Editing starts from the published version.';
+            draftReview.hidden = !draftNeedsReview();
+            if (draftReview.hidden) {
+                draftReview.open = false;
+                reviewedRevision = null;
+            } else {
+                draftMessage.textContent += ' Review the current published version before publishing this draft.';
+            }
             syncButtons();
         }
         function replaceRegionHtml(html) {
@@ -683,11 +742,11 @@
         }
         function renderPreview() {
             if (!isOpen() || ta.disabled) return;
-            var request = STATE.beginPreview();
+            var request = editorState.beginPreview();
             CLIENT.post('preview', { markdown: ta.value }, { signal: request.signal }).then(function (res) {
-                if (isOpen() && STATE.isCurrentPreview(request.generation)) { preview.innerHTML = res.html; }
+                if (isOpen() && editorState.isCurrentPreview(request.generation)) { preview.innerHTML = res.html; }
             }).catch(function (err) {
-                if (isOpen() && err.name !== 'AbortError' && STATE.isCurrentPreview(request.generation)) { setStatus(err.message, true); }
+                if (isOpen() && err.name !== 'AbortError' && editorState.isCurrentPreview(request.generation)) { setStatus(err.message, true); }
             });
         }
         function saveDraft(openPreview) {
@@ -716,7 +775,7 @@
             });
         }
         function publishCurrent() {
-            if (!canMutate()) return;
+            if (!canMutate() || draftNeedsReview()) return;
             var generation = editGeneration;
             setBusy(true);
             setStatus('Publishing…');
@@ -740,6 +799,51 @@
                 setBusy(false);
             });
         }
+        draftReview.addEventListener('toggle', function () {
+            var generation = ++reviewGeneration;
+            reviewedRevision = null;
+            syncButtons();
+            if (!draftReview.open || !isOpen()) return;
+            publishedReview.textContent = 'Loading published version…';
+            apiGet(key).then(function (res) {
+                if (!isOpen() || !draftReview.open || !draftNeedsReview() || generation !== reviewGeneration) return;
+                if (!res.draft || res.draft.revision !== draftRevision()) {
+                    throw new Error('The saved draft changed. Reopen this editor to review it.');
+                }
+                var meta = res.meta || {};
+                var metadata = Object.keys(meta).map(function (field) { return field + ': ' + meta[field]; }).join('\n');
+                publishedReview.textContent = res.revision === 'missing'
+                    ? 'There is no published version.'
+                    : (metadata ? metadata + '\n\n' : '') + (res.markdown || '');
+                reviewedRevision = res.revision;
+                syncButtons();
+            }).catch(function (err) {
+                if (generation === reviewGeneration) {
+                    publishedReview.textContent = err.message || 'Could not load the current published version.';
+                }
+            });
+        });
+        rebaseBtn.addEventListener('click', function () {
+            if (!canMutate() || !draftNeedsReview() || reviewedRevision === null) return;
+            var payload = currentPayload('draft');
+            payload.base_revision = reviewedRevision;
+            payload.rebase = '1';
+            var generation = editGeneration;
+            setBusy(true);
+            setStatus('Updating draft base…');
+            api('save-draft', payload).then(function (res) {
+                if (!isOpen()) return;
+                publishedRevision = res.draft.base_revision;
+                updateDraftState(res.draft);
+                setStatus(markSaved(generation) ? 'Draft base updated.' : 'Draft base updated. Newer edits are unsaved.');
+            }).catch(function (err) {
+                draftReview.open = false;
+                reviewedRevision = null;
+                setStatus(err.message, true);
+            }).finally(function () {
+                setBusy(false);
+            });
+        });
         function discardDraft() {
             if (!canMutate() || !currentDraft || !confirm('Discard the saved draft and return to the published version?')) return;
             var generation = editGeneration;
@@ -776,6 +880,10 @@
                 }
                 applyPayloadToPage(res);
                 updateDraftState(null);
+                if (clean && isPage && res.url && res.url !== window.location.pathname) {
+                    window.location.href = res.url + '#cms-edit';
+                    return;
+                }
                 loadRevisions();
                 setStatus(clean ? 'Revision restored.' : 'Revision restored. Newer edits are unsaved.');
             }).catch(function (err) {
@@ -813,8 +921,10 @@
 
         /* uploads: paste + drag/drop */
         function uploadFile(file) {
-            if (!file || ta.disabled) return;
-            STATE.enqueueUpload(function () {
+            if (!file || ta.disabled || !isOpen()) return;
+            pendingUploads += 1;
+            syncButtons();
+            editorState.enqueueUpload(function () {
                 if (!isOpen()) return;
                 setStatus('Uploading: ' + file.name + '…');
                 var fd = new FormData();
@@ -825,9 +935,24 @@
                     insertAtCaret(ta, res.markdown);
                 });
             }).catch(function (err) {
+                if (!isOpen()) return;
+                failedUploads.push(file);
                 setStatus(err.message || 'Network error while uploading.', true);
+            }).finally(function () {
+                pendingUploads -= 1;
+                if (isOpen()) syncButtons();
             });
         }
+        retryUploads.addEventListener('click', function () {
+            var files = failedUploads;
+            failedUploads = [];
+            files.forEach(uploadFile);
+        });
+        discardUploads.addEventListener('click', function () {
+            failedUploads = [];
+            syncButtons();
+            setStatus('Failed uploads discarded.');
+        });
         ta.addEventListener('paste', function (ev) {
             var files = ev.clipboardData && ev.clipboardData.files;
             if (files && files.length) {
@@ -902,10 +1027,10 @@
                 saveFeaturedImage(file);
             });
             featuredDrop.addEventListener('click', function () {
-                if (!busy && !ta.disabled) { featuredFileInput.click(); }
+                if (canMutate()) { featuredFileInput.click(); }
             });
             featuredDrop.addEventListener('keydown', function (ev) {
-                if ((ev.key === 'Enter' || ev.key === ' ') && !busy && !ta.disabled) {
+                if ((ev.key === 'Enter' || ev.key === ' ') && canMutate()) {
                     ev.preventDefault();
                     featuredFileInput.click();
                 }
@@ -913,7 +1038,7 @@
             ['dragover', 'dragenter'].forEach(function (evName) {
                 featuredDrop.addEventListener(evName, function (ev) {
                     ev.preventDefault();
-                    if (!busy && !ta.disabled) { featuredDrop.classList.add('cms-featured-image-dragover'); }
+                    if (canMutate()) { featuredDrop.classList.add('cms-featured-image-dragover'); }
                 });
             });
             ['dragleave', 'drop'].forEach(function (evName) {

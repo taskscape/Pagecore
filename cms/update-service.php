@@ -146,25 +146,25 @@ function cms_update_run($unattended, $force = true) {
         return array('status' => 'failed', 'message' => $state['error'] ? $state['error'] : 'No published version is known.');
     }
 
-    $installed = cms_build_identity();
-    $outcome = PagecoreUpdatePolicy::decide($installed, $state['latest'], cms_update_environment($unattended));
-    $from = PagecoreUpdatePolicy::describe($installed);
-    $to = PagecoreUpdatePolicy::describe($state['latest']);
-    if ($outcome['decision'] !== 'available') {
-        $status = $outcome['decision'] === 'up_to_date' ? 'up_to_date' : 'blocked';
-        return array('status' => $status, 'message' => $outcome['reason'], 'from' => $from, 'to' => $to);
-    }
-    if (!cms_cfg('update_apply', false)) {
-        return array('status' => 'available', 'message' => 'Version ' . $state['latest']['version'] . ' is available; update_apply is disabled.', 'from' => $from, 'to' => $to);
-    }
-    if ($unattended && !cms_cfg('update_auto_apply', true)) {
-        return array('status' => 'available', 'message' => 'Version ' . $state['latest']['version'] . ' is available; unattended updates are disabled.', 'from' => $from, 'to' => $to);
+    $environment = cms_update_environment($unattended);
+    $applyEnabled = cms_cfg('update_apply', false);
+    if (!$applyEnabled || ($unattended && !cms_cfg('update_auto_apply', true))) {
+        $installed = cms_build_identity();
+        $outcome = PagecoreUpdatePolicy::decide($installed, $state['latest'], $environment);
+        $from = PagecoreUpdatePolicy::describe($installed);
+        $to = PagecoreUpdatePolicy::describe($state['latest']);
+        if ($outcome['decision'] !== 'available') {
+            $status = $outcome['decision'] === 'up_to_date' ? 'up_to_date' : 'blocked';
+            return array('status' => $status, 'message' => $outcome['reason'], 'from' => $from, 'to' => $to);
+        }
+        $reason = $applyEnabled ? 'unattended updates are disabled' : 'update_apply is disabled';
+        return array('status' => 'available', 'message' => 'Version ' . $state['latest']['version'] . ' is available. ' . $reason . '.', 'from' => $from, 'to' => $to);
     }
 
     cms_audit_event('update.apply', 'started', array('to' => $state['latest']['version'], 'unattended' => (bool) $unattended));
-    $result = cms_update_installer()->apply($state['latest'], $installed);
-    cms_update_record($result, $unattended);
-    cms_audit_event('update.apply', $result->ok ? 'success' : 'failure', array(
+    $result = cms_update_installer()->apply($state['latest'], $environment);
+    if ($result->status !== 'up_to_date') { cms_update_record($result, $unattended); }
+    cms_audit_event('update.apply', $result->ok || $result->status === 'up_to_date' ? 'success' : 'failure', array(
         'status' => $result->status,
         'stage' => $result->stage,
         'to' => $state['latest']['version'],

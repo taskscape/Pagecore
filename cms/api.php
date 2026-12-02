@@ -105,11 +105,31 @@ function cms_preview_url($key) {
     return cms_admin_url('api.php') . '?action=preview-draft&key=' . rawurlencode($key);
 }
 
-function cms_editor_payload($kind, $path, $key = null) {
+/** Store the editor's base with the draft bytes so one atomic write changes both. */
+function cms_draft_bytes($markdown, $baseRevision) {
+    return $markdown . "\n<!-- pagecore-draft-base-v1: " . ($baseRevision ?? 'unknown') . ' ' . hash('sha256', $markdown) . " -->\n";
+}
+
+function cms_split_draft_bytes($raw) {
+    if (preg_match('~\n<!-- pagecore-draft-base-v1: (missing|unknown|[a-f0-9]{64}) ([a-f0-9]{64}) -->\n\z~', $raw, $matches, PREG_OFFSET_CAPTURE)) {
+        $markdown = substr($raw, 0, $matches[0][1]);
+        if (hash_equals($matches[2][0], hash('sha256', $markdown))) {
+            return array($markdown, $matches[1][0] === 'unknown' ? null : $matches[1][0]);
+        }
+    }
+    return array($raw, null);
+}
+
+function cms_editor_payload($kind, $path, $key = null, $isDraft = false) {
     $exists = is_file($path);
     $raw = $exists ? file_get_contents($path) : '';
     if ($raw === false) { throw new RuntimeException('Could not read the edited content.'); }
     $revision = $exists ? hash('sha256', $raw) : 'missing';
+    $draft = array();
+    if ($isDraft) {
+        list($raw, $baseRevision) = cms_split_draft_bytes($raw);
+        $draft['base_revision'] = $baseRevision;
+    }
     if ($kind === 'post' || ($key !== null && cms_page_definition($key) !== null)) {
         list($meta, $body) = cms_parse_front_matter($raw);
         if ($kind === 'region') { $meta = cms_page_meta($key, $path) + $meta; }
@@ -118,13 +138,13 @@ function cms_editor_payload($kind, $path, $key = null) {
             'meta'     => $meta,
             'html'     => cms_render_markdown($body),
             'revision' => $revision,
-        );
+        ) + $draft;
     }
     return array(
         'markdown' => $raw,
         'html'     => cms_render_markdown($raw),
         'revision' => $revision,
-    );
+    ) + $draft;
 }
 
 /** Reject a stale or absent optimistic-concurrency token before mutating a file. */
@@ -153,11 +173,19 @@ function cms_mutate_locked($resource, callable $callback) {
 }
 
 /** A request may only clear a draft that it explicitly identified. */
-function cms_expected_draft_path($kind, $id) {
+function cms_expected_draft_path($kind, $id, $publishedRevision = null) {
     if (!isset($_POST['draft_revision'])) { return null; }
     $path = cms_draft_path($kind, $id, false);
     if (!$path) { cms_fail('Invalid draft identifier.'); }
-    cms_require_revision($path, 'draft_revision');
+    $draftRevision = cms_require_revision($path, 'draft_revision');
+    if ($publishedRevision !== null && $draftRevision !== 'missing') {
+        $raw = @file_get_contents($path);
+        if ($raw === false) { cms_fail('Could not read the draft.', 500); }
+        list(, $draftBase) = cms_split_draft_bytes($raw);
+        if ($draftBase !== $publishedRevision) {
+            cms_fail('This draft needs review against the current published version before it can be published.', 409);
+        }
+    }
     return $path;
 }
 
@@ -205,10 +233,11 @@ function cms_run_indexed_mutation($path, callable $write, $backupKey = null, $dr
     });
 }
 
-function cms_draft_payload($kind, $id, $key) {
+function cms_draft_payload($kind, $id, $key, $publishedRevision) {
     $path = cms_draft_path($kind, $id, true);
     if (!$path) { return null; }
-    $payload = cms_editor_payload($kind, $path, $kind === 'post' ? null : $key);
+    $payload = cms_editor_payload($kind, $path, $kind === 'post' ? null : $key, true);
+    $payload['published_revision'] = $publishedRevision;
     $payload['updated'] = PagecoreTimePolicy::formatEpoch(filemtime($path), 'Y-m-d H:i:s', cms_cfg('timezone', 'UTC'));
     $payload['preview_url'] = cms_preview_url($key);
     return $payload;
@@ -282,12 +311,30 @@ function cms_page_meta_from_request(array $meta, $key, $strict) {
     return $meta;
 }
 
-function cms_write_editor_content($kind, $id, $path, $data) {
-    $draftPath = cms_expected_draft_path($kind, $id);
-    cms_run_indexed_mutation($path, function () use ($path, $data) {
-        return cms_atomic_write($path, $data);
-    }, cms_target_rel_key($kind, $id), $draftPath);
-    return cms_editor_payload($kind, $path, $kind === 'post' ? null : $id);
+/** Restore or import a page's body even when its old alias has been taken. */
+function cms_page_bytes_with_available_route($id, $data) {
+    list($meta, $body) = cms_parse_front_matter($data);
+    if (empty($meta['url']) || cms_page_route_available($id, $meta['url'])) { return $data; }
+    $meta['url'] = cms_page_url_for_title($id, $meta['title'] ?? cms_page_definition($id)['definition'][0] ?? $id);
+    return cms_build_front_matter($meta, $body);
+}
+
+function cms_write_editor_content($kind, $id, $path, callable $prepare, $publishedRevision = null) {
+    $page = $kind === 'region' && cms_page_definition($id) !== null;
+    $commit = function () use ($kind, $id, $path, $prepare, $publishedRevision, $page) {
+        clearstatcache(true);
+        $draftPath = cms_expected_draft_path($kind, $id, $publishedRevision);
+        $data = $prepare();
+        if ($page) { $data = cms_page_bytes_with_available_route($id, $data); }
+        cms_run_indexed_mutation($path, function () use ($path, $data) {
+            return cms_atomic_write($path, $data);
+        }, cms_target_rel_key($kind, $id), $draftPath);
+        $payload = cms_editor_payload($kind, $path, $kind === 'post' ? null : $id);
+        if ($page) { $payload['url'] = cms_page_url($id); }
+        return $payload;
+    };
+    // Distinct page mutations must choose and commit aliases under one lock.
+    return $page ? cms_with_resource_lock('page-routes', $commit) : $commit();
 }
 
 function cms_preview_page($key, $kind, array $payload) {
@@ -356,14 +403,14 @@ $actionHandlers = array(
     if (!is_file($path)) {
         if ($kind === 'post') { cms_fail('Post not found.', 404); }
         $payload = array('ok' => true, 'markdown' => '', 'html' => '', 'revision' => 'missing');
-        $draft = cms_draft_payload($kind, $key, $key);
+        $draft = cms_draft_payload($kind, $key, $key, 'missing');
         if ($draft) { $payload['draft'] = $draft; }
         cms_json($payload);
     }
     $id = $kind === 'post' ? $slug : $key;
     $payload = cms_editor_payload($kind, $path, $kind === 'post' ? null : $key);
     $payload['ok'] = true;
-    $draft = cms_draft_payload($kind, $id, $key);
+    $draft = cms_draft_payload($kind, $id, $key, $payload['revision']);
     if ($draft) { $payload['draft'] = $draft; }
     cms_json($payload);
 
@@ -420,7 +467,7 @@ $actionHandlers = array(
     $id = $kind === 'post' ? $slug : $key;
     $draftPath = cms_draft_path($kind, $id, true);
     if (!$draftPath) { cms_fail('Draft not found.', 404); }
-    cms_preview_page($key, $kind, cms_editor_payload($kind, $draftPath, $kind === 'post' ? null : $key));
+    cms_preview_page($key, $kind, cms_editor_payload($kind, $draftPath, $kind === 'post' ? null : $key, true));
 
     },
     'preview' => function () {
@@ -441,18 +488,18 @@ $actionHandlers = array(
     list($kind, $path, $slug) = $t;
     $id = $kind === 'post' ? $slug : $key;
     $payload = cms_mutate_locked(cms_target_rel_key($kind, $id), function () use ($kind, $path, $key, $id, $md) {
-        cms_require_revision($path);
-        if ($kind === 'post') {
-            if (!is_file($path)) { cms_fail('Post not found.', 404); }
-            list($meta, ) = cms_parse_front_matter(file_get_contents($path));
-            $data = cms_build_front_matter($meta, $md);
-        } elseif (cms_page_definition($key) !== null) {
-            list($meta, ) = cms_parse_front_matter(is_file($path) ? file_get_contents($path) : '');
-            $data = cms_build_front_matter(cms_page_meta_from_request($meta, $key, false), $md);
-        } else {
-            $data = $md;
-        }
-        $saved = cms_write_editor_content($kind, $id, $path, $data);
+        $publishedRevision = cms_require_revision($path);
+        $saved = cms_write_editor_content($kind, $id, $path, function () use ($kind, $path, $key, $md) {
+            if ($kind === 'post') {
+                if (!is_file($path)) { cms_fail('Post not found.', 404); }
+                return cms_build_front_matter(cms_current_post_meta($path), $md);
+            }
+            if (cms_page_definition($key) !== null) {
+                list($meta, ) = cms_parse_front_matter(is_file($path) ? file_get_contents($path) : '');
+                return cms_build_front_matter(cms_page_meta_from_request($meta, $key, false), $md);
+            }
+            return $md;
+        }, $publishedRevision);
         $saved['ok'] = true;
         return $saved;
     });
@@ -472,8 +519,27 @@ $actionHandlers = array(
     $id = $kind === 'post' ? $slug : $key;
     $draftPath = cms_draft_path($kind, $id, false);
     if (!$draftPath) { cms_fail('Invalid draft identifier.'); }
-    $draft = cms_mutate_locked(cms_target_rel_key($kind, $id), function () use ($kind, $id, $key, $path, $draftPath, $md) {
-        cms_require_revision($draftPath);
+    $requestedBase = isset($_POST['base_revision']) ? (string) $_POST['base_revision'] : null;
+    if ($requestedBase !== null && !preg_match('~\A(?:missing|[a-f0-9]{64})\z~', $requestedBase)) {
+        cms_fail('Invalid published base revision.', 400);
+    }
+    $rebase = ($_POST['rebase'] ?? '') === '1';
+    $draft = cms_mutate_locked(cms_target_rel_key($kind, $id), function () use ($kind, $id, $key, $path, $draftPath, $md, $requestedBase, $rebase) {
+        $draftRevision = cms_require_revision($draftPath);
+        $publishedRevision = cms_content_revision($path);
+        if ($publishedRevision === null) { cms_fail('Could not read the current published revision.', 500); }
+        $baseRevision = $requestedBase;
+        if ($draftRevision !== 'missing') {
+            $stored = @file_get_contents($draftPath);
+            if ($stored === false) { cms_fail('Could not read the draft.', 500); }
+            list(, $baseRevision) = cms_split_draft_bytes($stored);
+        }
+        if ($rebase) {
+            if ($draftRevision === 'missing' || $requestedBase !== $publishedRevision) {
+                cms_fail('The draft or published version changed. Review the current published version again.', 409);
+            }
+            $baseRevision = $publishedRevision;
+        }
         if ($kind === 'post') {
             if (!is_file($path)) { cms_fail('Post not found.', 404); }
             $basePath = cms_draft_path($kind, $id, true);
@@ -486,8 +552,8 @@ $actionHandlers = array(
         } else {
             $data = $md;
         }
-        if (!cms_atomic_write($draftPath, $data)) { cms_fail('Could not save draft.', 500); }
-        return cms_draft_payload($kind, $id, $key);
+        if (!cms_atomic_write($draftPath, cms_draft_bytes($data, $baseRevision))) { cms_fail('Could not save draft.', 500); }
+        return cms_draft_payload($kind, $id, $key, $publishedRevision);
     });
     cms_json(array('ok' => true, 'draft' => $draft));
 
@@ -504,19 +570,18 @@ $actionHandlers = array(
     list($kind, $path, $slug) = $t;
     $id = $kind === 'post' ? $slug : $key;
     $payload = cms_mutate_locked(cms_target_rel_key($kind, $id), function () use ($kind, $id, $key, $path, $md) {
-        cms_require_revision($path);
+        $publishedRevision = cms_require_revision($path);
         if ($kind === 'post' && !is_file($path)) { cms_fail('Post not found.', 404); }
-        $meta = $kind === 'post'
-            ? cms_post_meta_from_request(cms_current_post_meta($path), true)
-            : (cms_page_definition($key) !== null
-                ? cms_page_meta_from_request(cms_page_meta($key, $path), $key, true)
-                : null);
-        return cms_write_editor_content($kind, $id, $path, $meta === null ? $md : cms_build_front_matter($meta, $md));
+        return cms_write_editor_content($kind, $id, $path, function () use ($kind, $key, $path, $md) {
+            $meta = $kind === 'post'
+                ? cms_post_meta_from_request(cms_current_post_meta($path), true)
+                : (cms_page_definition($key) !== null
+                    ? cms_page_meta_from_request(cms_page_meta($key, $path), $key, true)
+                    : null);
+            return $meta === null ? $md : cms_build_front_matter($meta, $md);
+        }, $publishedRevision);
     });
     $payload['ok'] = true;
-    if ($kind === 'region' && cms_page_definition($key) !== null) {
-        $payload['url'] = cms_page_url($key);
-    }
     cms_audit_event('content.publish', 'success', array('kind' => $kind));
     cms_json($payload);
 
@@ -557,7 +622,7 @@ $actionHandlers = array(
         $data = @file_get_contents($revisionPath);
         if ($data === false) { cms_fail('Could not read the selected revision.', 500); }
         cms_utf8_or_fail($data);
-        return cms_write_editor_content($kind, $id, $path, $data);
+        return cms_write_editor_content($kind, $id, $path, static fn () => $data);
     });
     $payload['ok'] = true;
     cms_audit_event('content.restore', 'success', array('kind' => $kind));
@@ -636,18 +701,16 @@ $actionHandlers = array(
     $key = trim(isset($_POST['key']) ? (string) $_POST['key'] : '');
     cms_require_size($key, 'max_identifier_bytes', 512, 'Page identifier');
     cms_utf8_or_fail($key);
-    $configured = false;
-    foreach (cms_cfg('search_pages', array()) as $definition) {
-        if (isset($definition[2]) && (string) $definition[2] === $key) { $configured = true; break; }
-    }
-    if (!$configured) { cms_fail('Page content not found.', 404); }
+    if (cms_page_definition($key) === null) { cms_fail('Page content not found.', 404); }
     $path = cms_region_path($key, true);
     if (!$path) { cms_fail('Page Markdown not found.', 404); }
     cms_mutate_locked('pages/' . $key, function () use ($path, $key) {
         cms_require_revision($path);
-        cms_run_indexed_mutation($path, function () use ($path) {
-            return PagecoreOperationalBoundary::delete($path, 'page.delete', false)->ok;
-        }, 'pages/' . $key, cms_draft_path('region', $key, false));
+        cms_with_resource_lock('page-routes', function () use ($path, $key) {
+            cms_run_indexed_mutation($path, function () use ($path) {
+                return PagecoreOperationalBoundary::delete($path, 'page.delete', false)->ok;
+            }, 'pages/' . $key, cms_draft_path('region', $key, false));
+        });
     });
     cms_audit_event('content.delete', 'success', array('kind' => 'page'));
     cms_json(array('ok' => true, 'key' => $key));
@@ -685,9 +748,15 @@ $actionHandlers = array(
     $result = cms_mutate_locked('pages/' . $key, function () use ($path, $key, $markdown) {
         cms_require_revision($path);
         if (is_file($path)) { cms_fail('This file already exists.', 409); }
-        cms_run_indexed_mutation($path, function () use ($path, $markdown) {
-            return cms_atomic_write($path, str_replace("\r\n", "\n", $markdown));
-        });
+        $page = cms_page_definition($key) !== null;
+        $create = function () use ($path, $key, $markdown, $page) {
+            clearstatcache(true);
+            $data = str_replace("\r\n", "\n", $markdown);
+            if ($page) { $data = cms_page_bytes_with_available_route($key, $data); }
+            cms_run_indexed_mutation($path, static fn () => cms_atomic_write($path, $data));
+        };
+        if ($page) { cms_with_resource_lock('page-routes', $create); }
+        else { $create(); }
         return array('ok' => true, 'key' => $key, 'revision' => cms_content_revision($path), 'inventory' => cms_content_inventory());
     });
     cms_json($result);

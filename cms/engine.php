@@ -21,7 +21,7 @@ define('CMS_LOADED', 1);
 
 define('CMS_DIR', __DIR__);
 require_once __DIR__ . '/runtime.php';
-define('PAGECORE_VERSION', '2.56.0');
+define('PAGECORE_VERSION', '2.57.0');
 $cmsConfigFile = defined('CMS_CONFIG_FILE') ? CMS_CONFIG_FILE : getenv('PAGECORE_CONFIG');
 // Shared hosts set these with `SetEnv` in .htaccess, which reaches getenv()
 // under mod_php/CGI but only $_SERVER under PHP-FPM. Read both so one
@@ -477,49 +477,98 @@ function cms_page_meta($key, $path = null) {
 }
 
 /** The current public URL for a configured page, including its saved title-derived URL. */
-function cms_page_url($key, $fallback = '') {
+function cms_page_url($key, $fallback = '', ?array $routes = null) {
     $definition = cms_page_definition($key);
     if ($definition === null) { return $fallback; }
-    $meta = cms_page_meta($key);
-    if (!empty($meta['url']) && PagecoreRoutes::isLocalRoute($meta['url'])) { return $meta['url']; }
+    $meta = $routes['meta'][$key] ?? cms_page_meta($key);
+    if (!empty($meta['url']) && cms_page_route_available($key, $meta['url'], $routes)) { return $meta['url']; }
     return $definition['source_url'];
+}
+
+function cms_same_site_route_key(string $url): ?string {
+    $site = PagecoreRoutes::origin(cms_cfg('site_url', ''));
+    $absolute = cms_absolute_url($url);
+    return $site !== null && PagecoreRoutes::origin($absolute) === $site
+        ? PagecoreRoutes::routeKey($absolute) : null;
+}
+
+/** Read the page routes once for callers that compare or render several of them. */
+function cms_page_route_reservations(): array {
+    $fixed = cms_cfg('sitemap_extra_routes', array());
+    foreach (cms_cfg('categories', array()) as $category) { $fixed[] = $category[1]; }
+    $sources = $aliases = $meta = array();
+    foreach (cms_cfg('search_pages', array()) as $source => $page) {
+        $key = $page[2] ?? '';
+        if ($key === '') {
+            $fixed[] = $source;
+            continue;
+        }
+        $sourceRoute = cms_same_site_route_key($source);
+        if ($sourceRoute !== null) { $sources[$sourceRoute][$key] = true; }
+        $meta[$key] ??= cms_page_meta($key);
+        $alias = $meta[$key]['url'] ?? '';
+        if (PagecoreRoutes::isLocalRoute($alias) && strpbrk($alias, '?#') === false) {
+            $aliasRoute = cms_same_site_route_key($alias);
+            if ($aliasRoute !== null) { $aliases[$aliasRoute][$key] = true; }
+        }
+    }
+    $fixedRoutes = array();
+    foreach ($fixed as $reserved) {
+        $route = cms_same_site_route_key($reserved);
+        if ($route !== null) { $fixedRoutes[$route] = true; }
+    }
+    return array('fixed' => $fixedRoutes, 'sources' => $sources, 'aliases' => $aliases, 'meta' => $meta);
+}
+
+/** Source routes, public features, and page aliases share the same URL space. */
+function cms_page_route_available($key, string $url, ?array $routes = null): bool {
+    if (!PagecoreRoutes::isLocalRoute($url) || strpbrk($url, '?#') !== false) { return false; }
+    $route = cms_same_site_route_key($url);
+    if ($route === null) { return false; }
+    $routes ??= cms_page_route_reservations();
+    $owners = array($key => true);
+    if (isset($routes['fixed'][$route])
+        || array_diff_key($routes['sources'][$route] ?? array(), $owners)
+        || array_diff_key($routes['aliases'][$route] ?? array(), $owners)) { return false; }
+    $admin = cms_same_site_route_key(cms_admin_url());
+    if ($admin !== null && ($route === $admin || str_starts_with($route, rtrim($admin, '/') . '/'))) { return false; }
+    $pattern = cms_same_site_route_key(cms_post_url('{slug}'));
+    if ($pattern !== null && str_contains($pattern, '{slug}')
+        && preg_match('~^' . str_replace('\{slug\}', '[a-z0-9-]+', preg_quote($pattern, '~')) . '$~D', $route)) { return false; }
+    if (isset($routes['sources'][$route][$key])) { return true; }
+    $base = cms_same_site_route_key(cms_site_url());
+    $prefix = $base === null ? '' : rtrim($base, '/') . '/';
+    if ($prefix !== '' && str_starts_with($route, $prefix)) {
+        $relative = substr($route, strlen($prefix));
+        $root = rtrim(cms_cfg('site_root'), '/\\') . '/';
+        if ($relative !== '' && file_exists($root . $relative)) { return false; }
+    }
+    return true;
 }
 
 /** Build a readable, local page URL from a new page title. */
 function cms_page_url_for_title($key, $title) {
     $definition = cms_page_definition($key);
     if ($definition === null) { return ''; }
-    $slug = cms_post_slug_base($title);
-    $source = $definition['source_url'];
-    // Page titles map to sibling routes beneath the site's configured base,
-    // rather than nesting a renamed home page below its former route.
-    $base = rtrim((string) cms_cfg('base_url', ''), '/');
-    if ($base === '') { $base = rtrim(dirname(rtrim($source, '/')), '/'); }
-    $candidate = ($base === '' ? '' : $base) . '/' . rawurlencode($slug) . '/';
-    if ($candidate[0] !== '/') { $candidate = '/' . $candidate; }
-    $seen = array();
-    foreach (cms_cfg('search_pages', array()) as $url => $other) {
-        $otherKey = isset($other[2]) ? (string) $other[2] : '';
-        if ($otherKey !== '' && $otherKey !== $key) { $seen[cms_page_url($otherKey, (string) $url)] = true; }
-        elseif ($otherKey === '') { $seen[(string) $url] = true; }
+    $base = cms_post_slug_base($title);
+    $routes = cms_page_route_reservations();
+    for ($number = 1; $number <= 1000; $number++) {
+        $candidate = cms_site_url(PagecoreSlugPolicy::contentCandidate($base, $number) . '/');
+        if (cms_page_route_available($key, $candidate, $routes)) { return $candidate; }
     }
-    if (!isset($seen[$candidate])) { return $candidate; }
-    $number = 2;
-    do {
-        $suffix = '-' . $number;
-        $available = max(1, PagecoreSlugPolicy::CONTENT_MAX_LENGTH - strlen($suffix));
-        $candidate = ($base === '' ? '' : $base) . '/' . rawurlencode(substr(rtrim($slug, '-'), 0, $available) . $suffix) . '/';
-        if ($candidate[0] !== '/') { $candidate = '/' . $candidate; }
-        $number++;
-    } while (isset($seen[$candidate]));
-    return $candidate;
+    return $definition['source_url'];
 }
 
 /** Resolve a title-derived page URL back to the configured template route. */
 function cms_page_source_url($url) {
+    $requested = cms_same_site_route_key($url);
+    if ($requested === null) { return null; }
+    $routes = cms_page_route_reservations();
     foreach (cms_cfg('search_pages', array()) as $sourceUrl => $definition) {
         $key = isset($definition[2]) ? (string) $definition[2] : '';
-        if ($key !== '' && cms_page_url($key, (string) $sourceUrl) === $url) { return (string) $sourceUrl; }
+        if ($key !== '' && cms_same_site_route_key(cms_page_url($key, (string) $sourceUrl, $routes)) === $requested) {
+            return (string) $sourceUrl;
+        }
     }
     return null;
 }
@@ -677,7 +726,7 @@ function cms_media_write_meta($path, array $meta) {
 function cms_media_markdown(array $asset) {
     $label = $asset['meta']['caption'] !== '' ? $asset['meta']['caption'] : $asset['filename_base'];
     if ($asset['kind'] === 'pdf') {
-        return 'pdf:' . $asset['url'] . ' "' . str_replace('"', '', $label) . '"';
+        return PagecoreMarkdown::pdfDirective($asset['url'], $label);
     }
     $alt = $asset['meta']['alt'] !== '' ? $asset['meta']['alt'] : $asset['filename_base'];
     $caption = $asset['meta']['caption'] !== '' ? ' "' . str_replace('"', '', $asset['meta']['caption']) . '"' : '';
@@ -765,25 +814,33 @@ function cms_media_reference_impacts($url, $rel = '') {
     if ($rel !== '' && cms_cfg('uploads_url', '') !== '') {
         $needles[] = rtrim(cms_cfg('uploads_url'), '/') . '/' . str_replace('%2F', '/', rawurlencode(str_replace('\\', '/', $rel)));
     }
-    $needles = array_values(array_unique(array_merge($needles, array_map('cms_absolute_url', $needles))));
+    $absolute = array_map('cms_absolute_url', $needles);
+    $needles = array_values(array_unique(array_merge($needles, $absolute,
+        array_map(static fn ($value) => preg_replace('~^https?:~i', '', $value), $absolute))));
+    $identities = array_map(PagecoreMediaReferences::identity(...), $needles);
     $impacts = array();
     foreach (cms_cfg('static_media_references', array()) as $reference) {
-        if (in_array($reference, $needles, true)) { $impacts[] = array('type' => 'static', 'source' => 'configuration'); }
+        if (in_array(PagecoreMediaReferences::identity($reference), $identities, true)) {
+            $impacts[] = array('type' => 'static', 'source' => 'configuration');
+        }
     }
+    $content = cms_cfg('content_dir');
     $roots = array(
-        cms_cfg('content_dir') . '/pages',
-        cms_cfg('content_dir') . '/posts',
-        cms_cfg('content_dir') . '/.drafts',
+        array($content . '/pages', $content, 'content'),
+        array($content . '/posts', $content, 'content'),
+        array($content . '/.drafts', $content, 'content'),
+        array(cms_cfg('backup_dir'), cms_cfg('backup_dir'), 'revision'),
     );
-    foreach ($roots as $root) {
+    foreach ($roots as [$root, $base, $type]) {
         if (!is_dir($root)) { continue; }
         $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS));
         foreach ($it as $file) {
             if (!$file->isFile() || strtolower($file->getExtension()) !== 'md') { continue; }
-            $markdown = (string) file_get_contents($file->getPathname());
-            if (PagecoreMediaReferences::matches($markdown, $needles)) {
-                $relative = PagecorePathPolicy::relativeTo($file->getPathname(), cms_cfg('content_dir'));
-                $impacts[] = array('type' => 'content', 'source' => $relative !== null ? $relative : $file->getFilename());
+            $markdown = @file_get_contents($file->getPathname());
+            if ($markdown === false || PagecoreMediaReferences::matches($markdown, $needles)) {
+                $relative = PagecorePathPolicy::relativeTo($file->getPathname(), $base);
+                $impacts[] = array('type' => $markdown === false ? 'unreadable' : $type,
+                    'source' => $relative !== null ? $relative : $file->getFilename());
             }
         }
     }
@@ -815,45 +872,17 @@ function cms_build_front_matter(array $meta, $body) {
 /* -------------------------------------------------------------- rendering */
 function cms_parsedown() {
     static $pd = null;
-    if ($pd === null) {
-        require_once CMS_DIR . '/lib/Parsedown.php';
-        $pd = new Parsedown();
-        $pd->setBreaksEnabled(false);
-        // Editor-authored and imported Markdown is always untrusted. Raw HTML
-        // cannot bypass Parsedown's URL and attribute sanitization through a
-        // site-level configuration switch.
-        $pd->setSafeMode(true);
-        $pd->setUrlsLinked(false);
-    }
+    $pd ??= new PagecoreMarkdown();
     return $pd;
 }
 
 /**
- * Markdown -> HTML: Parsedown, then post-processing:
- *  - "pdf:/uploads/x.pdf \"Label\"" paragraphs -> inline PDF viewer with download fallback
+ * Markdown -> HTML: PageCore Markdown, then post-processing:
  *  - markdown-born <img> wrapped in <figure class="wp-block-image">
  *  - tables get class="cms-table"
  */
 function cms_render_markdown($md) {
     $html = cms_parsedown()->text((string) $md);
-
-    // pdf: directive — Parsedown renders it as a lone paragraph
-    $html = preg_replace_callback(
-        '~<p>\s*pdf:\s*(/[^\s"<]+\.pdf)(?:\s+&quot;([^&]*)&quot;|\s+"([^"<]*)")?\s*</p>~i',
-        function ($m) {
-            $url = htmlspecialchars($m[1], ENT_QUOTES, 'UTF-8');
-            $label = '';
-            if (isset($m[3]) && $m[3] !== '') { $label = $m[3]; }
-            elseif (isset($m[2]) && $m[2] !== '') { $label = $m[2]; }
-            if ($label === '') { $label = basename($m[1], '.pdf'); }
-            $lab = htmlspecialchars($label, ENT_QUOTES, 'UTF-8');
-            return '<figure class="pdf-embed">'
-                . '<object data="' . $url . '" type="application/pdf" width="100%" height="640" aria-label="' . $lab . '"></object>'
-                . '<figcaption class="pdf-download"><a href="' . $url . '" download>Download PDF: ' . $lab . '</a></figcaption>'
-                . '</figure>';
-        },
-        $html
-    );
 
     // wrap paragraph-level markdown images in a <figure>
     $html = preg_replace(
@@ -977,6 +1006,13 @@ function cms_absolute_url($url) {
     return $site . '/' . ltrim($url, '/');
 }
 
+/** Category membership affects whether front matter can be indexed. */
+function cms_posts_cache_context(): string {
+    $keys = array_keys(cms_cfg('categories', array()));
+    sort($keys, SORT_STRING);
+    return hash('sha256', PAGECORE_VERSION . "\0" . implode("\0", $keys));
+}
+
 /** Build the post list and fingerprint the same bytes used to build it. */
 function cms_scan_posts() {
     $list = array();
@@ -1024,16 +1060,17 @@ function cms_scan_posts() {
         return $c !== 0 ? $c : strcmp($a['slug'], $b['slug']);
     });
     ksort($files, SORT_STRING);
-    return array('posts' => $list, 'files' => $complete ? $files : null);
+    return array('posts' => $list, 'files' => $complete ? $files : null, 'context' => cms_posts_cache_context());
 }
 
 /** Publish a verified scan under the generated-indexes lock. */
 function cms_write_posts_snapshot_locked(array $scan) {
-    if ($scan['files'] === null || $scan['files'] !== PagecoreContentCache::manifest(cms_cfg('content_dir') . '/posts')) {
+    if ($scan['files'] === null || $scan['context'] !== cms_posts_cache_context()
+        || $scan['files'] !== PagecoreContentCache::manifest(cms_cfg('content_dir') . '/posts')) {
         $reason = 'source_changed';
     } else {
         $json = PagecoreJsonPolicy::encodeSubstituting($scan['posts']);
-        $manifest = PagecoreContentCache::manifestJson($scan['files'], $json);
+        $manifest = PagecoreContentCache::manifestJson($scan['files'], $json, $scan['context']);
         if ($manifest === false) {
             $reason = 'manifest_encode_failed';
         } elseif (!cms_atomic_write(cms_posts_index_path(), $json)) {
@@ -1086,7 +1123,7 @@ function cms_posts_index_fresh($raw = null) {
         $indexModified = PagecoreOperationalBoundary::modified($index, 'index.cache.modified');
         if (!$postsModified->ok || !$indexModified->ok || $postsModified->value > $indexModified->value) { return false; }
     }
-    return PagecoreContentCache::manifestMatches($manifest, $raw, $checkSources ? $postsDir : null);
+    return PagecoreContentCache::manifestMatches($manifest, $raw, $checkSources ? $postsDir : null, cms_posts_cache_context());
 }
 
 function cms_read_posts_cache() {
@@ -1096,10 +1133,18 @@ function cms_read_posts_cache() {
     if ($raw === false || !cms_posts_index_fresh($raw)) { return false; }
     $decoded = PagecoreJsonPolicy::decodeList($raw);
     if (!$decoded->ok) { return false; }
-    foreach ($decoded->value as $post) {
-        if (!is_array($post) || ($post['status'] ?? '') !== 'publish') { return false; }
+    $posts = $decoded->value;
+    $categories = cms_cfg('categories', array());
+    foreach ($posts as &$post) {
+        if (!is_array($post) || ($post['status'] ?? '') !== 'publish'
+            || !is_string($post['slug'] ?? null) || !is_string($post['date'] ?? null)
+            || !is_string($post['category'] ?? null)) { return false; }
+        $post['url'] = cms_post_url($post['slug']);
+        $post['category_label'] = $categories[$post['category']][0] ?? $post['category'];
+        $post['date_display'] = cms_date_display(($post['date_display'] ?? '') === '' ? '' : $post['date']);
     }
-    return $decoded->value;
+    unset($post);
+    return $posts;
 }
 
 /** All posts (newest first), optionally filtered by category slug. */
@@ -1114,12 +1159,6 @@ function cms_posts($category = null) {
                 $cache = cms_scan_posts()['posts'];
             }
         }
-        // URLs are derived data. Recompute them from each slug so a stale index
-        // cannot retain a broken post_url pattern after configuration is fixed.
-        foreach ($cache as &$cachedPost) {
-            if (isset($cachedPost['slug'])) { $cachedPost['url'] = cms_post_url($cachedPost['slug']); }
-        }
-        unset($cachedPost);
     }
     if ($category === null) { return $cache; }
     $out = array();
@@ -1345,8 +1384,8 @@ function cms_default_nav_items() {
     $items = array();
     foreach (cms_cfg('search_pages', array()) as $url => $def) {
         $items[] = array(
-            'label' => !empty($def[2]) ? cms_page_meta((string) $def[2])['title'] : (isset($def[0]) ? (string) $def[0] : $url),
-            'url' => !empty($def[2]) ? cms_page_url((string) $def[2], (string) $url) : $url,
+            'label' => isset($def[0]) ? (string) $def[0] : $url,
+            'url' => $url,
             'children' => array(),
         );
     }
@@ -1379,42 +1418,57 @@ function cms_normalize_nav_items($items) {
     return $out;
 }
 
-/** Keep authored navigation in step with configured pages whose titles changed. */
-function cms_apply_page_routes_to_nav(array $items) {
+/** Switch between stable source URLs and the aliases used on rendered pages. */
+function cms_apply_page_routes_to_nav(array $items, array $routes, bool $useSource = false) {
     $pages = array();
     foreach (cms_cfg('search_pages', array()) as $sourceUrl => $definition) {
         $key = isset($definition[2]) ? (string) $definition[2] : '';
         if ($key === '') { continue; }
-        $pages[(string) $sourceUrl] = array(
-            'title' => cms_page_meta($key)['title'],
-            'url' => cms_page_url($key, (string) $sourceUrl),
+        $url = cms_page_url($key, (string) $sourceUrl, $routes);
+        if ($useSource) {
+            if ($url !== $sourceUrl) { $pages[$url] = array('url' => $sourceUrl); }
+            continue;
+        }
+        $pages[$sourceUrl] = array(
+            'title' => $routes['meta'][$key]['title'],
+            'url' => $url,
             'configured_title' => isset($definition[0]) ? (string) $definition[0] : (string) $sourceUrl,
         );
     }
-    foreach ($items as &$item) {
-        if (isset($pages[$item['url']])) {
-            $page = $pages[$item['url']];
-            if ($item['label'] === $page['configured_title']) { $item['label'] = $page['title']; }
-            $item['url'] = $page['url'];
+    $rewrite = static function (array $nodes) use (&$rewrite, $pages, $useSource) {
+        foreach ($nodes as &$item) {
+            if (isset($pages[$item['url']])) {
+                $page = $pages[$item['url']];
+                if (!$useSource && $item['label'] === $page['configured_title']) { $item['label'] = $page['title']; }
+                $item['url'] = $page['url'];
+            }
+            if ($item['children']) { $item['children'] = $rewrite($item['children']); }
         }
-        $item['children'] = cms_apply_page_routes_to_nav($item['children']);
-    }
-    unset($item);
-    return $items;
+        unset($item);
+        return $nodes;
+    };
+    return $rewrite($items);
 }
 
-function cms_nav_items() {
+function cms_nav_source_items(?array $routes = null) {
     $file = cms_nav_file();
     if (is_file($file)) {
         $decoded = PagecoreJsonPolicy::decodeList((string) file_get_contents($file));
         $items = $decoded->ok ? cms_normalize_nav_items($decoded->value) : null;
-        if ($items !== null) { return cms_apply_page_routes_to_nav($items); }
+        if ($items !== null) {
+            return cms_apply_page_routes_to_nav($items, $routes ?? cms_page_route_reservations(), true);
+        }
     }
     return cms_default_nav_items();
 }
 
+function cms_nav_items() {
+    $routes = cms_page_route_reservations();
+    return cms_apply_page_routes_to_nav(cms_nav_source_items($routes), $routes);
+}
+
 function cms_nav_json() {
-    return PagecoreJsonPolicy::encodeStrict(cms_nav_items(), true);
+    return PagecoreJsonPolicy::encodeStrict(cms_nav_source_items(), true);
 }
 
 function cms_write_nav_json($raw, &$error = null) {
@@ -1428,6 +1482,7 @@ function cms_write_nav_json($raw, &$error = null) {
         $error = 'Navigation JSON is not valid.';
         return false;
     }
+    $items = cms_apply_page_routes_to_nav($items, cms_page_route_reservations(), true);
     try { $json = PagecoreJsonPolicy::encodeStrict($items, true); }
     catch (Throwable $exception) {
         $error = 'Navigation JSON could not be encoded.';
@@ -1646,10 +1701,22 @@ function cms_post_slug_base($title) {
 function cms_slugify($title) {
     $s = cms_post_slug_base($title);
     $slug = $s; $n = 2;
-    while (is_file(cms_cfg('content_dir') . '/posts/' . $slug . '.md')) {
+    while (cms_post_slug_occupied($slug)) {
         $slug = PagecoreSlugPolicy::contentCandidate($s, $n); $n++;
     }
     return $slug;
+}
+
+/** Retained material still belongs to the article that originally owned its slug. */
+function cms_post_slug_occupied($slug): bool {
+    $content = cms_cfg('content_dir');
+    foreach (array('/posts/' . $slug . '.md', '/posts/' . $slug . '.readers.jsonl', '/.drafts/posts/' . $slug . '.md') as $relative) {
+        $path = $content . $relative;
+        if (file_exists($path) || is_link($path)) { return true; }
+    }
+    $backups = cms_cfg('backup_dir') . '/posts';
+    if (!is_dir($backups)) { return false; }
+    return glob($backups . '/' . $slug . '.*.md', GLOB_ERR) !== array();
 }
 
 /**
@@ -1663,13 +1730,14 @@ function cms_reserve_post_slug($title, $maxAttempts = 1000) {
     for ($n = 1; $n <= $maxAttempts; $n++) {
         $slug = PagecoreSlugPolicy::contentCandidate($base, $n);
         $path = $dir . '/' . $slug . '.md';
-        if (is_file($path)) { continue; }
+        if (cms_post_slug_occupied($slug)) { continue; }
         $lockPath = $path . '.create.lock';
         $reservation = PagecoreOperationalBoundary::reserve($lockPath, 'post.slug.reserve');
         if (!$reservation->ok) { continue; }
         $lock = $reservation->value;
         // Recheck after acquiring the lock to coexist safely with external writers.
-        if (is_file($path)) {
+        clearstatcache(true);
+        if (cms_post_slug_occupied($slug)) {
             fclose($lock);
             PagecoreOperationalBoundary::delete($lockPath, 'post.slug.invalid_reservation');
             continue;
@@ -1728,13 +1796,12 @@ function cms_regenerate_indexes() {
 
 /** Rebuild artifacts under the generated-indexes lock and a caller-owned snapshot. */
 function cms_regenerate_indexes_locked() {
-    $site = rtrim(cms_cfg('site_url'), '/');
-
     // Scan disk once, then reuse the same list for every generated artifact.
     $scan = cms_scan_posts();
     $posts = $scan['posts'];
 
     $index = array();
+    $pageRoutes = cms_page_route_reservations();
     foreach (cms_cfg('search_pages', array()) as $url => $def) {
         $excerpt = '';
         if (!empty($def[2])) {
@@ -1745,8 +1812,8 @@ function cms_regenerate_indexes_locked() {
             }
         }
         $pageKey = !empty($def[2]) ? (string) $def[2] : '';
-        $index[] = array('t' => $pageKey !== '' ? cms_page_meta($pageKey)['title'] : $def[0],
-            'u' => $pageKey !== '' ? cms_page_url($pageKey, (string) $url) : $url, 'k' => $def[1], 'e' => $excerpt);
+        $index[] = array('t' => $pageKey !== '' ? $pageRoutes['meta'][$pageKey]['title'] : $def[0],
+            'u' => $pageKey !== '' ? cms_page_url($pageKey, (string) $url, $pageRoutes) : $url, 'k' => $def[1], 'e' => $excerpt);
     }
     foreach ($posts as $p) {
         $index[] = array('t' => $p['title'], 'u' => $p['url'],
@@ -1762,15 +1829,24 @@ function cms_regenerate_indexes_locked() {
 
     $urls = array();
     foreach (cms_cfg('search_pages', array()) as $url => $def) {
-        $urls[] = !empty($def[2]) ? cms_page_url((string) $def[2], (string) $url) : $url;
+        $urls[] = !empty($def[2]) ? cms_page_url((string) $def[2], (string) $url, $pageRoutes) : $url;
     }
     foreach ($posts as $p) { $urls[] = $p['url']; }
     foreach (cms_cfg('categories') as $def) { $urls[] = $def[1]; }
     foreach (cms_cfg('sitemap_extra_routes', array()) as $route) { $urls[] = $route; }
     $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
          . "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n";
-    foreach (array_unique($urls) as $u) {
-        $xml .= '  <url><loc>' . htmlspecialchars($site . $u, ENT_QUOTES, 'UTF-8') . "</loc></url>\n";
+    $site = PagecoreRoutes::origin(cms_cfg('site_url'));
+    $locations = array();
+    foreach ($urls as $route) {
+        $absolute = cms_absolute_url($route);
+        if ($site === null || PagecoreRoutes::origin($absolute) !== $site) { continue; }
+        $parts = parse_url($absolute);
+        $location = $site . ($parts['path'] ?? '/') . (isset($parts['query']) ? '?' . $parts['query'] : '');
+        $locations[$location] = true;
+    }
+    foreach (array_keys($locations) as $location) {
+        $xml .= '  <url><loc>' . htmlspecialchars($location, ENT_QUOTES, 'UTF-8') . "</loc></url>\n";
     }
     $xml .= "</urlset>\n";
     if (!cms_write_posts_snapshot_locked($scan)) {
